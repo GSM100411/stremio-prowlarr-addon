@@ -1,5 +1,6 @@
 import express, { Request, Response, NextFunction } from 'express';
 import path from 'path';
+import cors from 'cors';
 import { ProwlarrClient } from './clients/prowlarr-client';
 import { DebridManager } from './adapters/debrid-manager';
 import { StreamProcessor } from './stream-engine/stream-processor';
@@ -20,6 +21,14 @@ const app = express();
 app.set('trust proxy', 1);
 const PORT = process.env.PORT || 7000;
 const BASE_URL = process.env.BASE_URL || `http://localhost:${PORT}`;
+
+// CORS for Stremio Web
+app.use(cors({
+  origin: '*',
+  methods: ['GET', 'POST', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+  credentials: false
+}));
 
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));

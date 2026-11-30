@@ -11,15 +11,17 @@
     "watch": "tsc -w"
   },
   "dependencies": {
+    "axios": "^1.7.2",
+    "cors": "^2.8.6",
     "express": "^4.19.2",
-    "stremio-addon-sdk": "^1.6.7",
-    "axios": "^1.7.2"
+    "stremio-addon-sdk": "^1.6.7"
   },
   "devDependencies": {
+    "@types/cors": "^2.8.19",
     "@types/express": "^4.17.21",
     "@types/node": "^20.14.2",
-    "typescript": "^5.4.5",
-    "ts-node": "^10.9.2"
+    "ts-node": "^10.9.2",
+    "typescript": "^5.4.5"
   },
   "engines": {
     "node": ">=18.0.0"
