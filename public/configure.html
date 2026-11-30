@@ -1,0 +1,647 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Prowlarr Addon - Configuration</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --primary: #2563eb; --primary-hover: #1d4ed8; --success: #16a34a; --warning: #f59e0b; --danger: #dc2626;
+      --bg: #0f172a; --bg-card: #1e293b; --bg-input: #0f172a; --border: #334155; --text: #f1f5f9; --text-muted: #94a3b8;
+      --radius: 8px; --shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1);
+      --transition: all 0.2s ease;
+    }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.6; min-height: 100vh; }
+    .container { max-width: 1000px; margin: 0 auto; padding: 24px; }
+    header { text-align: center; margin-bottom: 32px; padding: 24px 0; }
+    h1 { font-size: 1.75rem; font-weight: 700; color: var(--text); margin-bottom: 8px; }
+    .subtitle { color: var(--text-muted); font-size: 1rem; }
+    .card { background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius); padding: 24px; margin-bottom: 24px; box-shadow: var(--shadow); }
+    .card h2 { font-size: 1.125rem; font-weight: 600; margin-bottom: 20px; padding-bottom: 12px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 10px; }
+    .card h2::before { content: ''; width: 8px; height: 8px; background: var(--primary); border-radius: 50%; }
+    .form-group { margin-bottom: 20px; }
+    label { display: block; font-size: 0.875rem; font-weight: 500; margin-bottom: 8px; color: var(--text); }
+    input, select { width: 100%; padding: 12px 14px; background: var(--bg-input); border: 1px solid var(--border); border-radius: var(--radius); color: var(--text); font-size: 0.9375rem; transition: var(--transition); }
+    input:focus, select:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 3px rgb(37 99 235 / 0.2); }
+    input::placeholder { color: var(--text-muted); }
+    .input-row { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 12px 24px; border-radius: var(--radius); font-weight: 600; font-size: 0.9375rem; border: none; cursor: pointer; transition: var(--transition); text-decoration: none; }
+    .btn-primary { background: var(--primary); color: white; }
+    .btn-primary:hover { background: var(--primary-hover); }
+    .btn-success { background: var(--success); color: white; }
+    .btn-success:hover { background: #15803d; }
+    .btn-danger { background: var(--danger); color: white; }
+    .btn-danger:hover { background: #b91c1c; }
+    .btn-outline { background: transparent; border: 1px solid var(--border); color: var(--text); }
+    .btn-outline:hover { background: var(--bg-input); border-color: var(--primary); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-group { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 16px; }
+    .indexer-list { max-height: 400px; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius); }
+    .indexer-item { display: flex; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--border); transition: var(--transition); gap: 12px; }
+    .indexer-item:last-child { border-bottom: none; }
+    .indexer-item:hover { background: var(--bg-input); }
+    .indexer-item input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--primary); flex-shrink: 0; }
+    .indexer-info { flex: 1; min-width: 0; }
+    .indexer-name { font-weight: 500; font-size: 0.9375rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .indexer-meta { display: flex; gap: 12px; margin-top: 4px; font-size: 0.75rem; color: var(--text-muted); flex-wrap: wrap; }
+    .badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 9999px; font-size: 0.6875rem; font-weight: 600; text-transform: uppercase; }
+    .badge-torrent { background: rgb(37 99 235 / 0.2); color: #93c5fd; }
+    .badge-usenet { background: rgb(168 85 247 / 0.2); color: #d8b4fe; }
+    .badge-enabled { background: rgb(22 163 74 / 0.2); color: #86efac; }
+    .badge-disabled { background: rgb(239 68 68 / 0.2); color: #fca5a5; }
+    .badge-warning { background: rgb(245 158 11 / 0.2); color: #fde047; }
+    .badge-error { background: rgb(220 38 38 / 0.2); color: #fca5a5; }
+    .status-indicator { display: inline-flex; align-items: center; gap: 6px; font-size: 0.875rem; }
+    .status-dot { width: 8px; height: 8px; border-radius: 50%; }
+    .status-dot.success { background: var(--success); }
+    .status-dot.error { background: var(--danger); }
+    .status-dot.warning { background: var(--warning); }
+    .status-dot.loading { background: var(--primary); animation: pulse 1.5s infinite; }
+    @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
+    .result-box { margin-top: 16px; padding: 16px; background: var(--bg-input); border-radius: var(--radius); border: 1px solid var(--border); font-family: monospace; font-size: 0.8125rem; max-height: 200px; overflow-y: auto; white-space: pre-wrap; display: none; }
+    .result-box.show { display: block; }
+    .result-success { border-color: var(--success); }
+    .result-error { border-color: var(--danger); }
+    .section-divider { height: 1px; background: var(--border); margin: 24px 0; }
+    .tabs { display: flex; border-bottom: 1px solid var(--border); margin-bottom: 20px; }
+    .tab { padding: 12px 20px; cursor: pointer; font-weight: 500; color: var(--text-muted); border-bottom: 2px solid transparent; margin-bottom: -1px; transition: var(--transition); }
+    .tab:hover { color: var(--text); }
+    .tab.active { color: var(--primary); border-bottom-color: var(--primary); }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; animation: fadeIn 0.2s ease; }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+    .install-section { text-align: center; padding: 24px; background: linear-gradient(135deg, rgb(37 99 235 / 0.1), rgb(168 85 247 / 0.1)); border-radius: var(--radius); border: 1px solid var(--border); }
+    .install-url { font-family: monospace; font-size: 0.8125rem; word-break: break-all; background: var(--bg-input); padding: 12px; border-radius: var(--radius); margin: 16px 0; border: 1px solid var(--border); }
+    .toast { position: fixed; bottom: 24px; right: 24px; padding: 16px 24px; border-radius: var(--radius); background: var(--bg-card); border: 1px solid var(--border); box-shadow: var(--shadow); display: flex; align-items: center; gap: 12px; transform: translateX(150%); transition: transform 0.3s ease; z-index: 1000; }
+    .toast.show { transform: translateX(0); }
+    .toast.success { border-left: 4px solid var(--success); }
+    .toast.error { border-left: 4px solid var(--danger); }
+    .toast.info { border-left: 4px solid var(--primary); }
+    @media (max-width: 640px) {
+      .container { padding: 16px; }
+      .input-row { grid-template-columns: 1fr; }
+      .btn-group { flex-direction: column; }
+      .btn-group .btn { width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>🎬 Prowlarr Stremio Addon</h1>
+      <p class="subtitle">Configuration de l'addon multi-sources avec débridage StreamThru / Decypharr</p>
+    </header>
+
+    <!-- Section 1: Prowlarr Connection -->
+    <section class="card" id="section-prowlarr">
+      <h2>🔗 Connexion Prowlarr</h2>
+      <div class="input-row">
+        <div class="form-group">
+          <label for="prowlarr-url">URL Prowlarr</label>
+          <input type="url" id="prowlarr-url" placeholder="http://localhost:9696 ou https://prowlarr.example.com" required>
+        </div>
+        <div class="form-group">
+          <label for="prowlarr-apikey">Clé API</label>
+          <input type="password" id="prowlarr-apikey" placeholder="Votre clé API Prowlarr" required>
+        </div>
+      </div>
+      <div class="btn-group">
+        <button class="btn btn-primary" id="btn-test-prowlarr">
+          <span>🔍</span> Tester la connexion & Charger les indexeurs
+        </button>
+      </div>
+      <div id="prowlarr-result" class="result-box"></div>
+    </section>
+
+    <!-- Section 2: Indexer Selection -->
+    <section class="card" id="section-indexers" style="display: none;">
+      <h2>📋 Sélection des indexeurs</h2>
+      <div class="btn-group" style="margin-bottom: 16px;">
+        <button class="btn btn-outline btn-sm" id="btn-select-all">✅ Tout sélectionner</button>
+        <button class="btn btn-outline btn-sm" id="btn-select-none">❌ Tout désélectionner</button>
+        <button class="btn btn-outline btn-sm" id="btn-select-active">🟢 Actifs seulement</button>
+        <button class="btn btn-outline btn-sm" id="btn-select-torrents">🧲 Torrents seulement</button>
+      </div>
+      <div class="indexer-list" id="indexer-list"></div>
+      <div style="margin-top: 16px; display: flex; justify-content: space-between; align-items: center; color: var(--text-muted); font-size: 0.875rem;">
+        <span id="indexer-count">0 indexeurs</span>
+        <span id="selected-count">0 sélectionnés</span>
+      </div>
+    </section>
+
+    <!-- Section 3: Debrid Configuration -->
+    <section class="card" id="section-debrid">
+      <h2>🔓 Configuration du débridage</h2>
+      <div class="tabs" id="debrid-tabs">
+        <button class="tab active" data-tab="streamthru">🌐 StreamThru</button>
+        <button class="tab" data-tab="decypharr">🔐 Decypharr</button>
+        <button class="tab" data-tab="direct">🔗 Direct</button>
+        <button class="tab" data-tab="none">❌ Aucun</button>
+      </div>
+
+      <div class="tab-panel active" id="panel-streamthru">
+        <div class="input-row">
+          <div class="form-group">
+            <label for="st-url">URL StreamThru</label>
+            <input type="url" id="st-url" placeholder="http://localhost:8080 ou https://streamthru.example.com">
+          </div>
+          <div class="form-group">
+            <label for="st-apikey">Clé API (optionnel)</label>
+            <input type="password" id="st-apikey" placeholder="Clé API StreamThru si authentification requise">
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="st-debrid-service">Service de débridage</label>
+          <select id="st-debrid-service">
+            <option value="">Sélectionnez un service</option>
+            <option value="realdebrid">Real-Debrid</option>
+            <option value="alldebrid">AllDebrid</option>
+            <option value="torbox">TorBox</option>
+            <option value="premiumize">Premiumize</option>
+            <option value="offcloud">Offcloud</option>
+            <option value="putio">Put.io</option>
+            <option value="easydebrid">EasyDebrid</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label for="st-debrid-apikey">Clé API du service de débridage</label>
+          <input type="password" id="st-debrid-apikey" placeholder="Clé API Real-Debrid, AllDebrid, etc.">
+        </div>
+        <div class="btn-group">
+          <button class="btn btn-outline" id="btn-test-streamthru">🔍 Tester StreamThru</button>
+        </div>
+        <div id="streamthru-result" class="result-box"></div>
+      </div>
+
+      <div class="tab-panel" id="panel-decypharr">
+        <div class="input-row">
+          <div class="form-group">
+            <label for="dc-url">URL Decypharr</label>
+            <input type="url" id="dc-url" placeholder="http://localhost:8081 ou https://decypharr.example.com">
+          </div>
+          <div class="form-group">
+            <label for="dc-token">Token d'accès (optionnel)</label>
+            <input type="password" id="dc-token" placeholder="Token Decypharr si authentification requise">
+          </div>
+        </div>
+        <div class="form-group">
+          <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+            <input type="checkbox" id="dc-prefer-cached" checked> Privilégier les flux déjà en cache
+          </label>
+        </div>
+        <div class="btn-group">
+          <button class="btn btn-outline" id="btn-test-decypharr">🔍 Tester Decypharr</button>
+        </div>
+        <div id="decypharr-result" class="result-box"></div>
+      </div>
+
+      <div class="tab-panel" id="panel-direct">
+        <div class="form-group">
+          <label for="direct-service">Service de débridage direct</label>
+          <select id="direct-service">
+            <option value="">Sélectionnez un service</option>
+            <option value="realdebrid">Real-Debrid</option>
+            <option value="alldebrid">AllDebrid</option>
+            <option value="premiumize">Premiumize</option>
+            <option value="torbox">TorBox</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label for="direct-apikey">Clé API</label>
+          <input type="password" id="direct-apikey" placeholder="Clé API du service choisi">
+        </div>
+      </div>
+
+      <div class="tab-panel" id="panel-none">
+        <p style="color: var(--text-muted); text-align: center; padding: 32px;">
+          Aucun débridage configuré. Les liens magnet/torrent bruts seront utilisés (nécessite un client torrent local dans Stremio).
+        </p>
+      </div>
+    </section>
+
+    <!-- Section 4: Sorting & Filtering -->
+    <section class="card">
+      <h2>⚙️ Options de tri et filtrage</h2>
+      <div class="input-row">
+        <div class="form-group">
+          <label for="sort-field">Critère de tri</label>
+          <select id="sort-field">
+            <option value="seeders">🌱 Seeders (décroissant)</option>
+            <option value="quality">🎬 Qualité / Résolution</option>
+            <option value="size">📦 Taille</option>
+            <option value="indexer">📋 Nom de l'indexeur</option>
+            <option value="score">⭐ Score global</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label for="sort-order">Ordre</label>
+          <select id="sort-order">
+            <option value="desc">🔽 Décroissant</option>
+            <option value="asc">🔼 Croissant</option>
+          </select>
+        </div>
+      </div>
+      <div class="input-row">
+        <div class="form-group">
+          <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+            <input type="checkbox" id="filter-no-seeders"> Masquer sans seeders
+          </label>
+        </div>
+        <div class="form-group">
+          <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+            <input type="checkbox" id="filter-unresolved"> Masquer non débridés
+          </label>
+        </div>
+      </div>
+      <div class="input-row">
+        <div class="form-group">
+          <label for="filter-min-seeders">Seeders minimum</label>
+          <input type="number" id="filter-min-seeders" min="0" placeholder="0">
+        </div>
+        <div class="form-group">
+          <label for="filter-max-size">Taille max (GB)</label>
+          <input type="number" id="filter-max-size" min="0" step="0.1" placeholder="0 (illimité)">
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 5: Install -->
+    <section class="card install-section">
+      <h2 style="border: none; padding: 0; margin-bottom: 16px;">📥 Installation dans Stremio</h2>
+      <p style="color: var(--text-muted); margin-bottom: 16px;">Copiez l'URL ci-dessous ou cliquez pour l'ouvrir directement dans Stremio</p>
+      <div class="install-url" id="manifest-url">Configurez d'abord l'addon pour générer l'URL</div>
+      <div class="btn-group" style="justify-content: center;">
+        <button class="btn btn-success" id="btn-copy-url">📋 Copier l'URL</button>
+        <button class="btn btn-primary" id="btn-open-stremio">🚀 Ouvrir dans Stremio</button>
+        <button class="btn btn-outline" id="btn-regenerate">🔄 Régénérer</button>
+      </div>
+    </section>
+  </div>
+
+  <div class="toast" id="toast" role="alert"></div>
+
+  <script>
+    // State
+    let indexers = [];
+    let currentConfig = {
+      prowlarr: { url: '', apiKey: '' },
+      selectedIndexerIds: [],
+      debrid: { type: 'none', streamthru: {}, decypharr: {} },
+      sorting: { field: 'seeders', order: 'desc' },
+      filtering: { hideNoSeeders: false, hideUnresolved: false, minSeeders: 0, maxSizeGB: 0 }
+    };
+
+    // DOM Elements
+    const prowlarrUrl = document.getElementById('prowlarr-url');
+    const prowlarrApiKey = document.getElementById('prowlarr-apikey');
+    const btnTestProwlarr = document.getElementById('btn-test-prowlarr');
+    const prowlarrResult = document.getElementById('prowlarr-result');
+    const sectionIndexers = document.getElementById('section-indexers');
+    const indexerList = document.getElementById('indexer-list');
+    const indexerCount = document.getElementById('indexer-count');
+    const selectedCount = document.getElementById('selected-count');
+    const btnSelectAll = document.getElementById('btn-select-all');
+    const btnSelectNone = document.getElementById('btn-select-none');
+    const btnSelectActive = document.getElementById('btn-select-active');
+    const btnSelectTorrents = document.getElementById('btn-select-torrents');
+
+    const stUrl = document.getElementById('st-url');
+    const stApiKey = document.getElementById('st-apikey');
+    const stDebridService = document.getElementById('st-debrid-service');
+    const stDebridApiKey = document.getElementById('st-debrid-apikey');
+    const btnTestStreamthru = document.getElementById('btn-test-streamthru');
+    const streamthruResult = document.getElementById('streamthru-result');
+
+    const dcUrl = document.getElementById('dc-url');
+    const dcToken = document.getElementById('dc-token');
+    const dcPreferCached = document.getElementById('dc-prefer-cached');
+    const btnTestDecypharr = document.getElementById('btn-test-decypharr');
+    const decypharrResult = document.getElementById('decypharr-result');
+
+    const directService = document.getElementById('direct-service');
+    const directApiKey = document.getElementById('direct-apikey');
+
+    const sortField = document.getElementById('sort-field');
+    const sortOrder = document.getElementById('sort-order');
+    const filterNoSeeders = document.getElementById('filter-no-seeders');
+    const filterUnresolved = document.getElementById('filter-unresolved');
+    const filterMinSeeders = document.getElementById('filter-min-seeders');
+    const filterMaxSize = document.getElementById('filter-max-size');
+
+    const manifestUrl = document.getElementById('manifest-url');
+    const btnCopyUrl = document.getElementById('btn-copy-url');
+    const btnOpenStremio = document.getElementById('btn-open-stremio');
+    const btnRegenerate = document.getElementById('btn-regenerate');
+
+    const tabs = document.querySelectorAll('.tab');
+    const panels = document.querySelectorAll('.tab-panel');
+
+    // Toast
+    function showToast(message, type = 'info') {
+      const toast = document.getElementById('toast');
+      toast.textContent = message;
+      toast.className = `toast ${type} show`;
+      setTimeout(() => toast.classList.remove('show'), 4000);
+    }
+
+    // Tab handling
+    tabs.forEach(tab => {
+      tab.addEventListener('click', () => {
+        tabs.forEach(t => t.classList.remove('active'));
+        panels.forEach(p => p.classList.remove('active'));
+        tab.classList.add('active');
+        document.getElementById(`panel-${tab.dataset.tab}`).classList.add('active');
+        currentConfig.debrid.type = tab.dataset.tab;
+      });
+    });
+
+    // Load saved config from URL hash
+    function loadConfigFromHash() {
+      const hash = window.location.hash.slice(1);
+      if (hash) {
+        try {
+          const config = JSON.parse(atob(hash));
+          if (config.prowlarr) {
+            prowlarrUrl.value = config.prowlarr.url || '';
+            prowlarrApiKey.value = config.prowlarr.apiKey || '';
+          }
+          if (config.selectedIndexerIds) {
+            currentConfig.selectedIndexerIds = config.selectedIndexerIds;
+          }
+          if (config.debrid) {
+            currentConfig.debrid = config.debrid;
+            tabs.forEach(t => t.classList.toggle('active', t.dataset.tab === config.debrid.type));
+            panels.forEach(p => p.classList.toggle('active', p.id === `panel-${config.debrid.type}`));
+            if (config.debrid.streamthru) {
+              stUrl.value = config.debrid.streamthru.url || '';
+              stApiKey.value = config.debrid.streamthru.apiKey || '';
+              stDebridService.value = config.debrid.streamthru.debridService || '';
+              stDebridApiKey.value = config.debrid.streamthru.debridApiKey || '';
+            }
+            if (config.debrid.decypharr) {
+              dcUrl.value = config.debrid.decypharr.url || '';
+              dcToken.value = config.debrid.decypharr.token || '';
+              dcPreferCached.checked = config.debrid.decypharr.preferCached !== false;
+            }
+            if (config.debrid.direct) {
+              directService.value = config.debrid.direct.service || '';
+              directApiKey.value = config.debrid.direct.apiKey || '';
+            }
+          }
+          if (config.sorting) {
+            sortField.value = config.sorting.field;
+            sortOrder.value = config.sorting.order;
+          }
+          if (config.filtering) {
+            filterNoSeeders.checked = config.filtering.hideNoSeeders;
+            filterUnresolved.checked = config.filtering.hideUnresolved;
+            filterMinSeeders.value = config.filtering.minSeeders || 0;
+            filterMaxSize.value = config.filtering.maxSizeGB || 0;
+          }
+          if (config.prowlarr?.url && config.prowlarr?.apiKey) {
+            testProwlarrConnection(true);
+          }
+        } catch (e) {
+          console.warn('Failed to parse config from hash:', e);
+        }
+      }
+    }
+
+    function saveConfigToHash() {
+      const config = getCurrentConfig();
+      const encoded = btoa(JSON.stringify(config));
+      window.location.hash = encoded;
+    }
+
+    function getCurrentConfig() {
+      return {
+        prowlarr: { url: prowlarrUrl.value, apiKey: prowlarrApiKey.value },
+        selectedIndexerIds: currentConfig.selectedIndexerIds,
+        debrid: {
+          type: currentConfig.debrid.type,
+          streamthru: { url: stUrl.value, apiKey: stApiKey.value, debridService: stDebridService.value, debridApiKey: stDebridApiKey.value },
+          decypharr: { url: dcUrl.value, token: dcToken.value, preferCached: dcPreferCached.checked },
+          direct: { service: directService.value, apiKey: directApiKey.value }
+        },
+        sorting: { field: sortField.value, order: sortOrder.value },
+        filtering: { hideNoSeeders: filterNoSeeders.checked, hideUnresolved: filterUnresolved.checked, minSeeders: parseInt(filterMinSeeders.value) || 0, maxSizeGB: parseFloat(filterMaxSize.value) || 0 }
+      };
+    }
+
+    function updateManifestUrl() {
+      const config = getCurrentConfig();
+      // We'll fetch the actual manifest URL from the server
+      fetch('/configure/manifest-url', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(config)
+      })
+      .then(r => r.json())
+      .then(data => {
+        manifestUrl.textContent = data.manifestUrl;
+        btnOpenStremio.onclick = () => window.open(data.stremioUrl, '_blank');
+      })
+      .catch(() => {
+        manifestUrl.textContent = 'Erreur lors de la génération';
+      });
+    }
+
+    // Prowlarr connection test
+    async function testProwlarrConnection(silent = false) {
+      if (!silent) {
+        btnTestProwlarr.disabled = true;
+        btnTestProwlarr.innerHTML = '<span>⏳</span> Test en cours...';
+        prowlarrResult.className = 'result-box';
+        prowlarrResult.textContent = '';
+      }
+
+      try {
+        const response = await fetch('/api/test-prowlarr', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: prowlarrUrl.value, apiKey: prowlarrApiKey.value })
+        });
+        const data = await response.json();
+
+        if (!silent) {
+          prowlarrResult.className = `result-box show ${data.success ? 'result-success' : 'result-error'}`;
+          prowlarrResult.textContent = data.message + (data.version ? ` (v${data.version})` : '');
+        }
+
+        if (data.success && data.indexers) {
+          indexers = data.indexers;
+          renderIndexers();
+          sectionIndexers.style.display = 'block';
+          currentConfig.selectedIndexerIds = indexers.filter(i => i.enabled).map(i => i.id);
+          updateSelectionCount();
+          if (!silent) showToast('Connexion Prowlarr réussie !', 'success');
+        } else if (!silent) {
+          showToast(data.message, 'error');
+        }
+      } catch (error) {
+        if (!silent) {
+          prowlarrResult.className = 'result-box show result-error';
+          prowlarrResult.textContent = `Erreur: ${error.message}`;
+          showToast('Erreur de connexion', 'error');
+        }
+      } finally {
+        if (!silent) {
+          btnTestProwlarr.disabled = false;
+          btnTestProwlarr.innerHTML = '<span>🔍</span> Tester la connexion & Charger les indexeurs';
+        }
+      }
+    }
+
+    function renderIndexers() {
+      indexerList.innerHTML = indexers.map(idx => {
+        const isSelected = currentConfig.selectedIndexerIds.includes(idx.id);
+        const statusClass = idx.status === 'active' ? 'success' : idx.status === 'warning' ? 'warning' : idx.status === 'error' ? 'error' : '';
+        const statusText = idx.status === 'active' ? 'Actif' : idx.status === 'warning' ? 'Avertissement' : idx.status === 'error' ? 'Erreur' : 'Inconnu';
+        
+        return `
+          <div class="indexer-item" data-id="${idx.id}">
+            <input type="checkbox" ${isSelected ? 'checked' : ''} onchange="toggleIndexer(${idx.id}, this.checked)">
+            <div class="indexer-info">
+              <div class="indexer-name">${escapeHtml(idx.name)}</div>
+              <div class="indexer-meta">
+                <span class="badge badge-${idx.protocol}">${idx.protocol}</span>
+                <span class="badge ${idx.enabled ? 'badge-enabled' : 'badge-disabled'}">${idx.enabled ? 'Activé' : 'Désactivé'}</span>
+                <span class="badge badge-${statusClass}">${statusText}</span>
+                ${idx.implementationName ? `<span>${escapeHtml(idx.implementationName)}</span>` : ''}
+              </div>
+            </div>
+          </div>
+        `;
+      }).join('');
+      indexerCount.textContent = `${indexers.length} indexeurs`;
+      updateSelectionCount();
+    }
+
+    window.toggleIndexer = function(id, checked) {
+      if (checked) {
+        if (!currentConfig.selectedIndexerIds.includes(id)) {
+          currentConfig.selectedIndexerIds.push(id);
+        }
+      } else {
+        currentConfig.selectedIndexerIds = currentConfig.selectedIndexerIds.filter(i => i !== id);
+      }
+      updateSelectionCount();
+      saveConfigToHash();
+      updateManifestUrl();
+    };
+
+    function updateSelectionCount() {
+      selectedCount.textContent = `${currentConfig.selectedIndexerIds.length} sélectionnés`;
+    }
+
+    btnSelectAll.addEventListener('click', () => {
+      currentConfig.selectedIndexerIds = indexers.map(i => i.id);
+      renderIndexers();
+      saveConfigToHash();
+      updateManifestUrl();
+    });
+
+    btnSelectNone.addEventListener('click', () => {
+      currentConfig.selectedIndexerIds = [];
+      renderIndexers();
+      saveConfigToHash();
+      updateManifestUrl();
+    });
+
+    btnSelectActive.addEventListener('click', () => {
+      currentConfig.selectedIndexerIds = indexers.filter(i => i.enabled && i.status === 'active').map(i => i.id);
+      renderIndexers();
+      saveConfigToHash();
+      updateManifestUrl();
+    });
+
+    btnSelectTorrents.addEventListener('click', () => {
+      currentConfig.selectedIndexerIds = indexers.filter(i => i.protocol === 'torrent' && i.enabled).map(i => i.id);
+      renderIndexers();
+      saveConfigToHash();
+      updateManifestUrl();
+    });
+
+    // Debrid tests
+    async function testDebrid(type, config) {
+      const btn = type === 'streamthru' ? btnTestStreamthru : btnTestDecypharr;
+      const resultEl = type === 'streamthru' ? streamthruResult : decypharrResult;
+      
+      btn.disabled = true;
+      btn.innerHTML = '<span>⏳</span> Test en cours...';
+      resultEl.className = 'result-box';
+      resultEl.textContent = '';
+
+      try {
+        const response = await fetch('/api/test-debrid', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ type, streamthru: type === 'streamthru' ? config : undefined, decypharr: type === 'decypharr' ? config : undefined })
+        });
+        const data = await response.json();
+        
+        resultEl.className = `result-box show ${data.success ? 'result-success' : 'result-error'}`;
+        resultEl.textContent = JSON.stringify(data.results, null, 2);
+        
+        if (data.success) {
+          showToast(`${type} test réussi`, 'success');
+        } else {
+          showToast('Test échoué', 'error');
+        }
+      } catch (error) {
+        resultEl.className = 'result-box show result-error';
+        resultEl.textContent = `Erreur: ${error.message}`;
+        showToast('Erreur de test', 'error');
+      } finally {
+        btn.disabled = false;
+        btn.innerHTML = type === 'streamthru' ? '🔍 Tester StreamThru' : '🔍 Tester Decypharr';
+      }
+    }
+
+    btnTestStreamthru.addEventListener('click', () => {
+      testDebrid('streamthru', { url: stUrl.value, apiKey: stApiKey.value, debridService: stDebridService.value, debridApiKey: stDebridApiKey.value });
+    });
+
+    btnTestDecypharr.addEventListener('click', () => {
+      testDebrid('decypharr', { url: dcUrl.value, token: dcToken.value, preferCached: dcPreferCached.checked });
+    });
+
+    // Event listeners for config changes
+    [prowlarrUrl, prowlarrApiKey, stUrl, stApiKey, stDebridService, stDebridApiKey, dcUrl, dcToken, dcPreferCached, directService, directApiKey, sortField, sortOrder, filterNoSeeders, filterUnresolved, filterMinSeeders, filterMaxSize].forEach(el => {
+      el.addEventListener('change', () => {
+        saveConfigToHash();
+        updateManifestUrl();
+      });
+      if (el.tagName === 'INPUT' && el.type !== 'checkbox') {
+        el.addEventListener('input', () => {
+          saveConfigToHash();
+          updateManifestUrl();
+        });
+      }
+    });
+
+    btnTestProwlarr.addEventListener('click', () => testProwlarrConnection(false));
+
+    btnCopyUrl.addEventListener('click', async () => {
+      await navigator.clipboard.writeText(manifestUrl.textContent);
+      showToast('URL copiée dans le presse-papiers !', 'success');
+    });
+
+    btnRegenerate.addEventListener('click', () => {
+      updateManifestUrl();
+      showToast('URL régénérée', 'info');
+    });
+
+    function escapeHtml(text) {
+      const div = document.createElement('div');
+      div.textContent = text;
+      return div.innerHTML;
+    }
+
+    // Initialize
+    loadConfigFromHash();
+    updateManifestUrl();
+  </script>
+</body>
+</html>

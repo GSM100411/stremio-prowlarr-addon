@@ -1,0 +1,292 @@
+import express, { Request, Response, NextFunction } from 'express';
+import path from 'path';
+import { ProwlarrClient } from './clients/prowlarr-client';
+import { DebridManager } from './adapters/debrid-manager';
+import { StreamProcessor } from './stream-engine/stream-processor';
+import {
+  AddonConfig,
+  ManifestConfig,
+  ProwlarrSearchParams,
+  ProwlarrIndexer,
+  IndexerError,
+  SearchStats,
+  StremioStream,
+  StatusStream,
+  StreamResult
+} from './types';
+import { decodeConfig, validateConfig, getDefaultConfig, encodeConfig, generateStremioInstallUrl, generateManifestUrl } from './utils/config-encoder';
+
+const app = express();
+const PORT = process.env.PORT || 7000;
+const BASE_URL = process.env.BASE_URL || `http://localhost:${PORT}`;
+
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+app.use(express.static(path.join(__dirname, '../public')));
+
+let prowlarrClient: ProwlarrClient;
+let debridManager: DebridManager;
+let streamProcessor: StreamProcessor;
+let currentConfig: AddonConfig = getDefaultConfig();
+let cachedIndexers: ProwlarrIndexer[] = [];
+
+function initializeServices(config: AddonConfig): void {
+  currentConfig = config;
+  prowlarrClient = new ProwlarrClient(config.prowlarr);
+  debridManager = new DebridManager(config.debrid);
+  streamProcessor = new StreamProcessor(config.sorting, config.filtering);
+}
+
+initializeServices(getDefaultConfig());
+
+const MANIFEST: ManifestConfig = {
+  id: 'org.stremio.prowlarr.addon',
+  name: 'Prowlarr Multi-Source',
+  version: '1.0.0',
+  description: 'Stremio addon for Prowlarr with StreamThru/Decypharr debrid support. Progressive loading with real-time status.',
+  resources: ['stream'],
+  types: ['movie', 'series'],
+  catalogs: [],
+  idPrefixes: ['tt', 'kitsu'],
+  behaviorHints: {
+    configurable: true,
+    configurationRequired: true
+  }
+};
+
+app.get('/manifest.json', (req: Request, res: Response) => {
+  res.json(MANIFEST);
+});
+
+app.get('/manifest.json/:encodedConfig', async (req: Request, res: Response) => {
+  const decoded = await decodeConfig(req.params.encodedConfig);
+  if (decoded && validateConfig(decoded)) {
+    initializeServices(decoded);
+    res.json(MANIFEST);
+  } else {
+    res.status(400).json({ error: 'Invalid configuration' });
+  }
+});
+
+app.get('/configure', (req: Request, res: Response) => {
+  res.sendFile(path.join(__dirname, '../public/configure.html'));
+});
+
+app.get('/configure/manifest-url', async (req: Request, res: Response) => {
+  const manifestUrl = await generateManifestUrl(BASE_URL, currentConfig);
+  const stremioUrl = generateStremioInstallUrl(manifestUrl);
+  res.json({ manifestUrl, stremioUrl });
+});
+
+app.post('/api/test-prowlarr', async (req: Request, res: Response) => {
+  try {
+    const { url, apiKey } = req.body;
+    if (!url || !apiKey) {
+      return res.status(400).json({ success: false, message: 'URL et clé API requises' });
+    }
+    const client = new ProwlarrClient({ url, apiKey });
+    const result = await client.testConnection();
+    if (result.success) {
+      const indexers = await client.getIndexers();
+      return res.json({ success: true, message: result.message, indexers, version: result.version });
+    }
+    res.json(result);
+  } catch (error) {
+    res.status(500).json({ success: false, message: `Erreur: ${error instanceof Error ? error.message : error}` });
+  }
+});
+
+app.post('/api/test-debrid', async (req: Request, res: Response) => {
+  try {
+    const { type, streamthru, decypharr } = req.body;
+    const config: any = { type };
+    if (streamthru) config.streamthru = streamthru;
+    if (decypharr) config.decypharr = decypharr;
+    
+    const manager = new DebridManager(config);
+    const results = await manager.testAllConnections();
+    res.json({ success: true, results });
+  } catch (error) {
+    res.status(500).json({ success: false, message: `Erreur: ${error instanceof Error ? error.message : error}` });
+  }
+});
+
+app.get('/stream/:type/:id.json', async (req: Request, res: Response) => {
+  try {
+    const { type, id } = req.params;
+    const { season, episode } = req.query;
+
+    if (!['movie', 'series'].includes(type)) {
+      return res.status(400).json({ streams: [], error: 'Type non supporté' });
+    }
+
+    const imdbId = id.startsWith('tt') ? id : undefined;
+    const kitsuId = id.startsWith('kitsu:') ? id : undefined;
+
+    const searchParams: ProwlarrSearchParams = {
+      type: type as 'movie' | 'series',
+      imdbId,
+      kitsuId,
+      season: season ? parseInt(season as string) : undefined,
+      episode: episode ? parseInt(episode as string) : undefined,
+      limit: 100,
+      indexerIds: currentConfig.selectedIndexerIds.length > 0 ? currentConfig.selectedIndexerIds : undefined
+    };
+
+    if (currentConfig.selectedIndexerIds.length === 0) {
+      return res.json({
+        streams: [{
+          name: '⚠️ Configuration requise',
+          title: 'Aucun indexeur sélectionné',
+          description: 'Configurez l\'addon pour sélectionner des indexeurs Prowlarr'
+        }]
+      });
+    }
+
+    const startTime = Date.now();
+    let allResults: any[] = [];
+    let allErrors: IndexerError[] = [];
+    let completedIndexers = 0;
+    let totalResults = 0;
+    let debridResolved = 0;
+
+    const progressStreams: StatusStream[] = [];
+
+    const sendProgress = (streams: (StremioStream | StatusStream)[]) => {
+      res.write(`data: ${JSON.stringify({ streams })}\n\n`);
+    };
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
+
+    const initialProgress: StatusStream = {
+      name: '🔍 Démarrage de la recherche...',
+      description: `Interrogation de ${currentConfig.selectedIndexerIds.length} indexeur(s)`,
+      type: 'progress'
+    };
+    sendProgress([initialProgress]);
+
+    const { allResults: results, errors, stats } = await prowlarrClient.searchAllIndexersParallel(
+      searchParams,
+      currentConfig.selectedIndexerIds,
+      4,
+      15000,
+      (completed, total, indexerName) => {
+        completedIndexers = completed;
+        const progress: StatusStream = {
+          name: `📊 Progression: ${completed}/${total}`,
+          description: `✅ ${indexerName} terminé • ${totalResults} flux au total`,
+          type: 'progress'
+        };
+        sendProgress([progress]);
+      }
+    );
+
+    allResults = results;
+    allErrors = errors;
+    totalResults = stats.totalResults;
+
+    if (allResults.length === 0 && allErrors.length > 0) {
+      const errorStreams = allErrors.map(e => ({
+        name: `❌ ${e.indexerName}`,
+        title: `${e.indexerName} - Erreur`,
+        description: `${e.message} (${e.errorType})`
+      }));
+      return res.end(`data: ${JSON.stringify({ streams: errorStreams })}\n\n`);
+    }
+
+    if (debridManager.isConfigured() && allResults.length > 0) {
+      const debridProgress: StatusStream = {
+        name: '🔄 Débridage en cours',
+        description: `Résolution de ${Math.min(allResults.length, 50)} flux...`,
+        type: 'progress'
+      };
+      sendProgress([debridProgress]);
+
+      const debridResults = new Map<string, any>();
+      const toDebrid = allResults.slice(0, 50);
+
+      for (let i = 0; i < toDebrid.length; i++) {
+        const result = toDebrid[i];
+        try {
+          const debridResult = await debridManager.resolve(result);
+          if (debridResult) {
+            debridResults.set(`${result.indexerId}:${result.guid || result.title}`, debridResult);
+            debridResolved++;
+          }
+        } catch (error) {
+          console.warn(`Debrid failed for ${result.title}:`, error);
+        }
+
+        if (i % 5 === 0 || i === toDebrid.length - 1) {
+          const progress: StatusStream = {
+            name: '🔄 Débridage en cours',
+            description: `Résolu: ${debridResolved}/${i + 1} • ${result.indexer || 'indexer'}`,
+            type: 'progress'
+          };
+          sendProgress([progress]);
+        }
+      }
+
+      const finalStats: SearchStats = {
+        totalIndexers: currentConfig.selectedIndexerIds.length,
+        completedIndexers: stats.completed,
+        failedIndexers: stats.failed,
+        totalResults: allResults.length,
+        debridResolved,
+        startTime,
+        endTime: Date.now()
+      };
+
+      const streamResult = streamProcessor.processResults(allResults, debridResults, allErrors, finalStats);
+      const allStreams = [...streamResult.streams, ...streamResult.statusStreams];
+      
+      res.end(`data: ${JSON.stringify({ streams: allStreams })}\n\n`);
+    } else {
+      const finalStats: SearchStats = {
+        totalIndexers: currentConfig.selectedIndexerIds.length,
+        completedIndexers: stats.completed,
+        failedIndexers: stats.failed,
+        totalResults: allResults.length,
+        debridResolved: 0,
+        startTime,
+        endTime: Date.now()
+      };
+
+      const debridResults = new Map<string, any>();
+      const streamResult = streamProcessor.processResults(allResults, debridResults, allErrors, finalStats);
+      const allStreams = [...streamResult.streams, ...streamResult.statusStreams];
+      
+      res.end(`data: ${JSON.stringify({ streams: allStreams })}\n\n`);
+    }
+  } catch (error) {
+    console.error('Stream error:', error);
+    res.status(500).end(`data: ${JSON.stringify({ 
+      streams: [{
+        name: '❌ Erreur serveur',
+        title: 'Erreur interne',
+        description: error instanceof Error ? error.message : 'Erreur inconnue'
+      }] 
+    })}\n\n`);
+  }
+});
+
+app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
+  console.error('Server error:', err);
+  res.status(500).json({ error: 'Internal server error' });
+});
+
+app.listen(PORT, () => {
+  console.log(`🚀 Stremio Prowlarr Addon running on ${BASE_URL}`);
+  console.log(`📋 Configure: ${BASE_URL}/configure`);
+  console.log(`📦 Manifest: ${BASE_URL}/manifest.json`);
+});
+
+process.on('SIGTERM', () => {
+  console.log('SIGTERM received, shutting down...');
+  process.exit(0);
+});
+
+export { app, initializeServices, currentConfig };

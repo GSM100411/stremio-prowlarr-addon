@@ -1,0 +1,355 @@
+import axios, { AxiosInstance, AxiosError, AxiosRequestConfig } from 'axios';
+import {
+  ProwlarrConfig,
+  ProwlarrIndexer,
+  ProwlarrSearchResult,
+  ProwlarrSearchParams,
+  IndexerError
+} from '../types';
+
+export class ProwlarrClient {
+  private client: AxiosInstance;
+  private config: ProwlarrConfig;
+
+  constructor(config: ProwlarrConfig) {
+    this.config = config;
+    this.client = axios.create({
+      baseURL: config.url.replace(/\/$/, ''),
+      headers: {
+        'X-Api-Key': config.apiKey,
+        'Content-Type': 'application/json',
+        'Accept': 'application/json'
+      },
+      timeout: 30000,
+      validateStatus: (status) => status < 500
+    });
+  }
+
+  async testConnection(): Promise<{ success: boolean; message: string; version?: string }> {
+    try {
+      const response = await this.client.get('/api/v1/health');
+      if (response.status === 200) {
+        return {
+          success: true,
+          message: 'Connexion réussie',
+          version: response.data?.version || 'unknown'
+        };
+      }
+      return {
+        success: false,
+        message: `Health check failed: ${response.status} ${response.statusText}`
+      };
+    } catch (error) {
+      return this.handleConnectionError(error);
+    }
+  }
+
+  async getIndexers(): Promise<ProwlarrIndexer[]> {
+    try {
+      const response = await this.client.get('/api/v1/indexer');
+      if (response.status === 200 && Array.isArray(response.data)) {
+        return response.data.map((idx: any) => this.mapIndexer(idx));
+      }
+      throw new Error(`Unexpected response: ${response.status}`);
+    } catch (error) {
+      throw this.enhanceError(error, 'getIndexers');
+    }
+  }
+
+  async search(params: ProwlarrSearchParams, indexerIds?: number[]): Promise<ProwlarrSearchResult[]> {
+    const searchParams = new URLSearchParams();
+    
+    if (params.query) searchParams.append('query', params.query);
+    if (params.type) searchParams.append('type', params.type);
+    if (params.imdbId) searchParams.append('imdbId', params.imdbId);
+    if (params.tmdbId) searchParams.append('tmdbId', params.tmdbId.toString());
+    if (params.tvdbId) searchParams.append('tvdbId', params.tvdbId.toString());
+    if (params.tvMazeId) searchParams.append('tvMazeId', params.tvMazeId.toString());
+    if (params.kitsuId) searchParams.append('kitsuId', params.kitsuId);
+    if (params.season) searchParams.append('season', params.season.toString());
+    if (params.episode) searchParams.append('episode', params.episode.toString());
+    if (params.categories?.length) searchParams.append('categories', params.categories.join(','));
+    if (indexerIds?.length) searchParams.append('indexerIds', indexerIds.join(','));
+    if (params.limit) searchParams.append('limit', params.limit.toString());
+    if (params.offset) searchParams.append('offset', params.offset.toString());
+
+    try {
+      const response = await this.client.get(`/api/v1/search?${searchParams.toString()}`);
+      if (response.status === 200 && Array.isArray(response.data)) {
+        return response.data.map((r: any) => this.mapSearchResult(r));
+      }
+      throw new Error(`Search failed: ${response.status} ${response.statusText}`);
+    } catch (error) {
+      throw this.enhanceError(error, 'search');
+    }
+  }
+
+  async searchByIndexer(params: ProwlarrSearchParams, indexerId: number, timeoutMs: number = 15000): Promise<{
+    results: ProwlarrSearchResult[];
+    error?: IndexerError;
+  }> {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      const searchParams = new URLSearchParams();
+      if (params.query) searchParams.append('query', params.query);
+      if (params.type) searchParams.append('type', params.type);
+      if (params.imdbId) searchParams.append('imdbId', params.imdbId);
+      if (params.tmdbId) searchParams.append('tmdbId', params.tmdbId.toString());
+      if (params.tvdbId) searchParams.append('tvdbId', params.tvdbId.toString());
+      if (params.tvMazeId) searchParams.append('tvMazeId', params.tvMazeId.toString());
+      if (params.kitsuId) searchParams.append('kitsuId', params.kitsuId);
+      if (params.season) searchParams.append('season', params.season.toString());
+      if (params.episode) searchParams.append('episode', params.episode.toString());
+      if (params.categories?.length) searchParams.append('categories', params.categories.join(','));
+      searchParams.append('indexerIds', indexerId.toString());
+      if (params.limit) searchParams.append('limit', params.limit.toString());
+
+      const response = await this.client.get(`/api/v1/search?${searchParams.toString()}`, {
+        signal: controller.signal,
+        timeout: timeoutMs
+      });
+
+      clearTimeout(timeoutId);
+
+      if (response.status === 200 && Array.isArray(response.data)) {
+        return {
+          results: response.data.map((r: any) => this.mapSearchResult(r))
+        };
+      }
+
+      return {
+        results: [],
+        error: this.createIndexerError(indexerId, 'unknown', `Search returned ${response.status}`)
+      };
+    } catch (error: unknown) {
+      clearTimeout(timeoutId);
+      
+      const axiosError = error as AxiosError;
+      if (axios.isCancel(error) || axiosError.name === 'AbortError' || axiosError.code === 'ECONNABORTED') {
+        return {
+          results: [],
+          error: this.createIndexerError(indexerId, 'timeout', `Timeout après ${timeoutMs}ms`)
+        };
+      }
+      if (axiosError.response) {
+        const status = axiosError.response.status;
+        if (status === 403 || status === 401) {
+          return {
+            results: [],
+            error: this.createIndexerError(indexerId, 'auth', 'Erreur d\'authentification / cookie expiré')
+          };
+        }
+        if (status === 503 || status === 502) {
+          return {
+            results: [],
+            error: this.createIndexerError(indexerId, 'cloudflare', 'Blocage Cloudflare ou service indisponible')
+          };
+        }
+        if (status === 0 || status >= 500) {
+          return {
+            results: [],
+            error: this.createIndexerError(indexerId, 'network', `Erreur réseau: ${status}`)
+          };
+        }
+      }
+
+      if (axiosError.code === 'ENOTFOUND' || axiosError.code === 'ECONNREFUSED') {
+        return {
+          results: [],
+          error: this.createIndexerError(indexerId, 'network', 'Connexion refusée / DNS')
+        };
+      }
+
+      return {
+        results: [],
+        error: this.createIndexerError(indexerId, 'unknown', axiosError.message || 'Erreur inconnue')
+      };
+    }
+  }
+
+  async searchAllIndexersParallel(
+    params: ProwlarrSearchParams,
+    indexerIds: number[],
+    concurrency: number = 4,
+    timeoutPerIndexer: number = 15000,
+    onProgress?: (completed: number, total: number, indexerName: string) => void
+  ): Promise<{
+    allResults: ProwlarrSearchResult[];
+    errors: IndexerError[];
+    stats: { completed: number; failed: number; totalResults: number };
+  }> {
+    const allResults: ProwlarrSearchResult[] = [];
+    const errors: IndexerError[] = [];
+    let completed = 0;
+    const total = indexerIds.length;
+
+    const queue = [...indexerIds];
+    const running: Promise<void>[] = [];
+
+    const processNext = async () => {
+      if (queue.length === 0) return;
+      
+      const indexerId = queue.shift()!;
+      const indexer = await this.getIndexerById(indexerId);
+      const indexerName = indexer?.name || `ID:${indexerId}`;
+
+      const promise = this.searchByIndexer(params, indexerId, timeoutPerIndexer)
+        .then(({ results, error }) => {
+          if (results.length > 0) {
+            allResults.push(...results);
+          }
+          if (error) {
+            errors.push(error);
+          }
+        })
+        .finally(() => {
+          completed++;
+          onProgress?.(completed, total, indexerName);
+        });
+
+      running.push(promise);
+
+      if (running.length >= concurrency) {
+        await Promise.race(running);
+        const idx = running.findIndex(p => 
+          (p as any).__resolved === true
+        );
+        if (idx >= 0) running.splice(idx, 1);
+      }
+
+      return processNext();
+    };
+
+    await Promise.all(Array.from({ length: Math.min(concurrency, total) }, () => processNext()));
+    await Promise.all(running);
+
+    return {
+      allResults,
+      errors,
+      stats: {
+        completed: completed - errors.length,
+        failed: errors.length,
+        totalResults: allResults.length
+      }
+    };
+  }
+
+  private async getIndexerById(id: number): Promise<ProwlarrIndexer | null> {
+    try {
+      const response = await this.client.get(`/api/v1/indexer/${id}`);
+      if (response.status === 200) {
+        return this.mapIndexer(response.data);
+      }
+    } catch {}
+    return null;
+  }
+
+  private mapIndexer(data: any): ProwlarrIndexer {
+    return {
+      id: data.id,
+      name: data.name,
+      protocol: data.protocol?.toLowerCase() === 'usenet' ? 'usenet' : 'torrent',
+      enabled: data.enabled === true,
+      tags: data.tags || [],
+      categories: data.categories || [],
+      status: this.mapStatus(data.status),
+      errorMessage: data.errorMessage,
+      lastTested: data.lastTested,
+      implementation: data.implementation,
+      implementationName: data.implementationName,
+      supportsRss: data.supportsRss === true,
+      supportsSearch: data.supportsSearch === true,
+      priority: data.priority || 0
+    };
+  }
+
+  private mapStatus(status?: string): ProwlarrIndexer['status'] {
+    if (!status) return 'unknown';
+    const s = status.toLowerCase();
+    if (s === 'active' || s === 'ok') return 'active';
+    if (s === 'warning') return 'warning';
+    if (s === 'error' || s === 'failed') return 'error';
+    return 'unknown';
+  }
+
+  private mapSearchResult(data: any): ProwlarrSearchResult {
+    return {
+      indexerId: data.indexerId,
+      indexer: data.indexer,
+      indexerFlags: data.indexerFlags,
+      protocol: data.protocol?.toLowerCase() === 'usenet' ? 'usenet' : 'torrent',
+      title: data.title,
+      guid: data.guid,
+      link: data.link,
+      comments: data.comments,
+      publishDate: data.publishDate,
+      category: data.category || [],
+      categoryDesc: data.categoryDesc,
+      size: data.size || 0,
+      files: data.files,
+      grabUrl: data.grabUrl,
+      magnetUrl: data.magnetUrl,
+      seeders: data.seeders,
+      leechers: data.leechers,
+      downloadVolumeFactor: data.downloadVolumeFactor,
+      uploadVolumeFactor: data.uploadVolumeFactor,
+      infoHash: data.infoHash,
+      age: data.age,
+      ageHours: data.ageHours,
+      ageMinutes: data.ageMinutes,
+      ageSeconds: data.ageSeconds,
+      languages: data.languages,
+      quality: data.quality
+    };
+  }
+
+  private handleConnectionError(error: unknown): { success: boolean; message: string } {
+    if (axios.isAxiosError(error)) {
+      if (error.code === 'ENOTFOUND') {
+        return { success: false, message: 'DNS introuvable - vérifiez l\'URL Prowlarr' };
+      }
+      if (error.code === 'ECONNREFUSED') {
+        return { success: false, message: 'Connexion refusée - Prowlarr inaccessible' };
+      }
+      if (error.response?.status === 401 || error.response?.status === 403) {
+        return { success: false, message: 'Clé API invalide ou manquante' };
+      }
+      if (error.response?.status === 404) {
+        return { success: false, message: 'Endpoint non trouvé - vérifiez l\'URL de base' };
+      }
+      return { success: false, message: `Erreur: ${error.message}` };
+    }
+    return { success: false, message: `Erreur inattendue: ${error}` };
+  }
+
+  private enhanceError(error: unknown, operation: string): Error {
+    if (axios.isAxiosError(error)) {
+      const msg = error.response?.data?.message || error.message;
+      return new Error(`Prowlarr ${operation} failed: ${msg}`);
+    }
+    return error instanceof Error ? error : new Error(`Prowlarr ${operation} failed: ${error}`);
+  }
+
+  private createIndexerError(
+    indexerId: number,
+    errorType: IndexerError['errorType'],
+    message: string
+  ): IndexerError {
+    return {
+      indexerId,
+      indexerName: `Indexer ${indexerId}`,
+      errorType,
+      message,
+      timestamp: new Date().toISOString(),
+      recoverable: errorType !== 'auth'
+    };
+  }
+
+  updateConfig(config: ProwlarrConfig): void {
+    this.config = config;
+    this.client.defaults.baseURL = config.url.replace(/\/$/, '');
+    this.client.defaults.headers['X-Api-Key'] = config.apiKey;
+  }
+}
