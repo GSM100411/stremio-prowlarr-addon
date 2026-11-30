@@ -72,10 +72,28 @@ app.get('/configure', (req: Request, res: Response) => {
   res.sendFile(path.join(__dirname, '../public/configure.html'));
 });
 
-app.get('/configure/manifest-url', async (req: Request, res: Response) => {
-  const manifestUrl = await generateManifestUrl(BASE_URL, currentConfig);
-  const stremioUrl = generateStremioInstallUrl(manifestUrl);
-  res.json({ manifestUrl, stremioUrl });
+app.post('/configure/manifest-url', async (req: Request, res: Response) => {
+  try {
+    const config = req.body;
+    if (!validateConfig(config)) {
+      return res.status(400).json({ 
+        error: 'Configuration invalide', 
+        details: 'Vérifiez les champs obligatoires (Prowlarr URL, API Key, indexeurs sélectionnés, type de débridage, tri, filtres)' 
+      });
+    }
+
+    const baseUrl = BASE_URL || `${req.protocol}://${req.get('host')}`;
+    const manifestUrl = await generateManifestUrl(baseUrl, config);
+    const stremioUrl = generateStremioInstallUrl(manifestUrl);
+    
+    res.json({ manifestUrl, stremioUrl });
+  } catch (error) {
+    console.error('Manifest URL generation error:', error);
+    res.status(500).json({ 
+      error: 'Erreur lors de la génération', 
+      details: error instanceof Error ? error.message : 'Erreur inconnue' 
+    });
+  }
 });
 
 app.post('/api/test-prowlarr', async (req: Request, res: Response) => {

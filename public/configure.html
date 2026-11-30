@@ -73,6 +73,7 @@
     @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
     .install-section { text-align: center; padding: 24px; background: linear-gradient(135deg, rgb(37 99 235 / 0.1), rgb(168 85 247 / 0.1)); border-radius: var(--radius); border: 1px solid var(--border); }
     .install-url { font-family: monospace; font-size: 0.8125rem; word-break: break-all; background: var(--bg-input); padding: 12px; border-radius: var(--radius); margin: 16px 0; border: 1px solid var(--border); }
+    .install-url.error { border-color: var(--danger); color: var(--danger); background: rgb(220 38 38 / 0.1); }
     .toast { position: fixed; bottom: 24px; right: 24px; padding: 16px 24px; border-radius: var(--radius); background: var(--bg-card); border: 1px solid var(--border); box-shadow: var(--shadow); display: flex; align-items: center; gap: 12px; transform: translateX(150%); transition: transform 0.3s ease; z-index: 1000; }
     .toast.show { transform: translateX(0); }
     .toast.success { border-left: 4px solid var(--success); }
@@ -361,7 +362,7 @@
       const hash = window.location.hash.slice(1);
       if (hash) {
         try {
-          const config = JSON.parse(atob(hash));
+          const config = JSON.parse(decodeURIComponent(escape(atob(hash))));
           if (config.prowlarr) {
             prowlarrUrl.value = config.prowlarr.url || '';
             prowlarrApiKey.value = config.prowlarr.apiKey || '';
@@ -410,7 +411,7 @@
 
     function saveConfigToHash() {
       const config = getCurrentConfig();
-      const encoded = btoa(JSON.stringify(config));
+      const encoded = btoa(unescape(encodeURIComponent(JSON.stringify(config))));
       window.location.hash = encoded;
     }
 
@@ -431,19 +432,27 @@
 
     function updateManifestUrl() {
       const config = getCurrentConfig();
-      // We'll fetch the actual manifest URL from the server
       fetch('/configure/manifest-url', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(config)
       })
-      .then(r => r.json())
+      .then(async r => {
+        const data = await r.json();
+        if (!r.ok) {
+          throw new Error(data.details || data.error || `HTTP ${r.status}`);
+        }
+        return data;
+      })
       .then(data => {
         manifestUrl.textContent = data.manifestUrl;
         btnOpenStremio.onclick = () => window.open(data.stremioUrl, '_blank');
+        manifestUrl.classList.remove('error');
       })
-      .catch(() => {
-        manifestUrl.textContent = 'Erreur lors de la génération';
+      .catch(err => {
+        manifestUrl.textContent = `Erreur: ${err.message}`;
+        manifestUrl.classList.add('error');
+        showToast(`Erreur génération URL: ${err.message}`, 'error');
       });
     }
 
