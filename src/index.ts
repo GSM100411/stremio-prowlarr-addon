@@ -85,15 +85,22 @@ app.post('/configure/manifest-url', async (req: Request, res: Response) => {
 
     const proto = req.get('x-forwarded-proto') || req.protocol;
     const host = req.get('host');
-    let baseUrl = BASE_URL || `${proto}://${host}`;
-    // Ensure baseUrl has protocol
-    if (!/^https?:\/\//i.test(baseUrl)) {
-      baseUrl = `${proto}://${baseUrl}`;
+    
+    // Build baseUrl with explicit priority: BASE_URL env > request headers > fallback
+    let baseUrl = BASE_URL;
+    if (!baseUrl || !/^https?:\/\//i.test(baseUrl)) {
+      baseUrl = `${proto}://${host}`;
     }
+    // Ensure no trailing slash and has protocol
     baseUrl = baseUrl.replace(/\/$/, '');
+    if (!/^https?:\/\//i.test(baseUrl)) {
+      baseUrl = `https://${baseUrl.replace(/^https?:\/\//i, '')}`;
+    }
+    
     const manifestUrl = await generateManifestUrl(baseUrl, config);
     const stremioUrl = generateStremioInstallUrl(manifestUrl);
     
+    console.log('[manifest-url] baseUrl:', baseUrl, 'manifestUrl:', manifestUrl);
     res.json({ manifestUrl, stremioUrl });
   } catch (error) {
     console.error('Manifest URL generation error:', error);

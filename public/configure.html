@@ -432,6 +432,7 @@
 
     function updateManifestUrl() {
       const config = getCurrentConfig();
+      console.log('[configure] Requesting manifest URL with config:', config);
       fetch('/configure/manifest-url', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -439,12 +440,16 @@
       })
       .then(async r => {
         const data = await r.json();
+        console.log('[configure] Response:', data);
         if (!r.ok) {
           throw new Error(data.details || data.error || `HTTP ${r.status}`);
         }
         return data;
       })
       .then(data => {
+        if (!data.manifestUrl || !data.manifestUrl.startsWith('http')) {
+          throw new Error(`Invalid manifestUrl: ${data.manifestUrl}`);
+        }
         manifestUrl.textContent = data.manifestUrl;
         btnOpenStremio.onclick = () => window.open(data.stremioUrl, '_blank');
         manifestUrl.classList.remove('error');
