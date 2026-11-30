@@ -49,30 +49,32 @@ function initializeServices(config: AddonConfig): void {
 
 initializeServices(getDefaultConfig());
 
-const MANIFEST: ManifestConfig = {
-  id: 'org.stremio.prowlarr.addon',
-  name: 'Prowlarr Multi-Source',
-  version: '1.0.0',
-  description: 'Stremio addon for Prowlarr with StreamThru/Decypharr debrid support. Progressive loading with real-time status.',
-  resources: ['stream'],
-  types: ['movie', 'series'],
-  catalogs: [],
-  idPrefixes: ['tt', 'kitsu'],
-  behaviorHints: {
-    configurable: true,
-    configurationRequired: true
-  }
-};
+function buildManifest(config?: AddonConfig): ManifestConfig {
+  return {
+    id: 'org.stremio.prowlarr.addon',
+    name: 'Prowlarr Multi-Source',
+    version: '1.0.0',
+    description: 'Stremio addon for Prowlarr with StreamThru/Decypharr debrid support. Progressive loading with real-time status.',
+    resources: ['stream'],
+    types: ['movie', 'series'],
+    catalogs: [],
+    idPrefixes: ['tt', 'kitsu'],
+    behaviorHints: {
+      configurable: true,
+      configurationRequired: !config
+    }
+  };
+}
 
 app.get('/manifest.json', (req: Request, res: Response) => {
-  res.json(MANIFEST);
+  res.json(buildManifest());
 });
 
 app.get('/manifest.json/:encodedConfig', async (req: Request, res: Response) => {
   const decoded = await decodeConfig(req.params.encodedConfig);
   if (decoded && validateConfig(decoded)) {
     initializeServices(decoded);
-    res.json(MANIFEST);
+    res.json(buildManifest(decoded));
   } else {
     res.status(400).json({ error: 'Invalid configuration' });
   }
