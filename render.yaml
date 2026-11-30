@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: stremio-prowlarr-addon
+    env: node
+    region: frankfurt
+    plan: free
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    envVars:
+      - key: NODE_VERSION
+        value: 20
+      - key: PORT
+        value: 10000
+      - key: BASE_URL
+        fromService:
+          type: web
+          name: stremio-prowlarr-addon
+          property: host
+    healthCheckPath: /manifest.json
+    autoDeploy: true
