@@ -17,6 +17,7 @@ import {
 import { decodeConfig, validateConfig, getDefaultConfig, encodeConfig, generateStremioInstallUrl, generateManifestUrl } from './utils/config-encoder';
 
 const app = express();
+app.set('trust proxy', 1);
 const PORT = process.env.PORT || 7000;
 const BASE_URL = process.env.BASE_URL || `http://localhost:${PORT}`;
 
@@ -82,7 +83,9 @@ app.post('/configure/manifest-url', async (req: Request, res: Response) => {
       });
     }
 
-    const baseUrl = BASE_URL || `${req.protocol}://${req.get('host')}`;
+    const proto = req.get('x-forwarded-proto') || req.protocol;
+    const host = req.get('host');
+    const baseUrl = BASE_URL || `${proto}://${host}`.replace(/\/$/, '');
     const manifestUrl = await generateManifestUrl(baseUrl, config);
     const stremioUrl = generateStremioInstallUrl(manifestUrl);
     
