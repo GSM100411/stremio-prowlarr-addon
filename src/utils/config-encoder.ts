@@ -24,7 +24,9 @@ export async function decodeConfig(encoded: string): Promise<AddonConfig | null>
 
 export async function generateManifestUrl(baseUrl: string, config: AddonConfig): Promise<string> {
   const encoded = await encodeConfig(config);
-  return `${baseUrl}/manifest.json/${encoded}`;
+  // Standard stremio-addon-sdk convention: config BEFORE manifest.json so Stremio
+  // can derive the addon base URL (<baseUrl>/<encoded>) for stream requests.
+  return `${baseUrl}/${encoded}/manifest.json`;
 }
 
 export function generateConfigureUrl(baseUrl: string): string {
@@ -32,7 +34,9 @@ export function generateConfigureUrl(baseUrl: string): string {
 }
 
 export function generateStremioInstallUrl(manifestUrl: string): string {
-  return `stremio://${encodeURIComponent(manifestUrl)}`;
+  // Canonical Stremio deep link: stremio://<host><path> (protocol stripped).
+  // This format is the most reliable across Stremio Desktop, Web and Android.
+  return manifestUrl.replace(/^https?:\/\//i, 'stremio://');
 }
 
 export function validateConfig(config: any): config is AddonConfig {

@@ -79,13 +79,28 @@ function buildManifest(config?: AddonConfig): ManifestConfig {
 }
 
 app.get('/manifest.json', (req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.json(buildManifest());
 });
 
+// Standard stremio-addon-sdk convention: /<encodedConfig>/manifest.json
+app.get('/:encodedConfig/manifest.json', async (req: Request, res: Response) => {
+  const decoded = await decodeConfig(req.params.encodedConfig);
+  if (decoded && validateConfig(decoded)) {
+    initializeServices(decoded);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.json(buildManifest(decoded));
+  } else {
+    res.status(400).json({ error: 'Invalid configuration' });
+  }
+});
+
+// Backward compatibility: /manifest.json/<encodedConfig>
 app.get('/manifest.json/:encodedConfig', async (req: Request, res: Response) => {
   const decoded = await decodeConfig(req.params.encodedConfig);
   if (decoded && validateConfig(decoded)) {
     initializeServices(decoded);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.json(buildManifest(decoded));
   } else {
     res.status(400).json({ error: 'Invalid configuration' });
@@ -205,21 +220,29 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
     let totalResults = 0;
     let debridResolved = 0;
 
+    // SSE only when the client explicitly requests it
+    const wantsSSE = (req.get('accept') || '').includes('text/event-stream');
+    const useSSE = wantsSSE;
+
     const sendProgress = (streams: (StremioStream | StatusStream)[]) => {
-      res.write(`data: ${JSON.stringify({ streams })}\n\n`);
+      if (!useSSE || res.writableEnded) return;
+      res.write(`data: ${JSON.stringify({ streams })}\n\n`, 'utf8');
     };
 
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
-    res.flushHeaders();
+    if (useSSE) {
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders();
 
-    const initialProgress: StatusStream = {
-      name: '🔍 Démarrage de la recherche...',
-      description: `Interrogation de ${config.selectedIndexerIds.length} indexeur(s)`,
-      type: 'progress'
-    };
-    sendProgress([initialProgress]);
+      const initialProgress: StatusStream = {
+        name: '🔍 Démarrage de la recherche...',
+        description: `Interrogation de ${config.selectedIndexerIds.length} indexeur(s)`,
+        type: 'progress'
+      };
+      sendProgress([initialProgress]);
+    }
 
     const { allResults: results, errors, stats } = await prowlarrClient.searchAllIndexersParallel(
       searchParams,
@@ -227,6 +250,7 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
       4,
       15000,
       (completed, total, indexerName) => {
+        if (!useSSE) return;
         const progress: StatusStream = {
           name: `📊 Progression: ${completed}/${total}`,
           description: `✅ ${indexerName} terminé • ${totalResults} flux au total`,
@@ -246,8 +270,13 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
         title: `${e.indexerName} - Erreur`,
         description: `${e.message} (${e.errorType})`
       }));
-      return res.end(`data: ${JSON.stringify({ streams: errorStreams })}\n\n`);
+      if (useSSE) {
+        return res.end(`data: ${JSON.stringify({ streams: errorStreams })}\n\n`, 'utf8');
+      }
+      return res.json({ streams: errorStreams });
     }
+
+    const debridResults = new Map<string, any>();
 
     if (debridManager.isConfigured() && allResults.length > 0) {
       const debridProgress: StatusStream = {
@@ -257,7 +286,6 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
       };
       sendProgress([debridProgress]);
 
-      const debridResults = new Map<string, any>();
       const toDebrid = allResults.slice(0, 50);
 
       for (let i = 0; i < toDebrid.length; i++) {
@@ -272,7 +300,7 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
           console.warn(`Debrid failed for ${result.title}:`, error);
         }
 
-        if (i % 5 === 0 || i === toDebrid.length - 1) {
+        if (useSSE && (i % 5 === 0 || i === toDebrid.length - 1)) {
           const progress: StatusStream = {
             name: '🔄 Débridage en cours',
             description: `Résolu: ${debridResolved}/${i + 1} • ${result.indexer || 'indexer'}`,
@@ -281,47 +309,40 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
           sendProgress([progress]);
         }
       }
-
-      const finalStats: SearchStats = {
-        totalIndexers: config.selectedIndexerIds.length,
-        completedIndexers: stats.completed,
-        failedIndexers: stats.failed,
-        totalResults: allResults.length,
-        debridResolved,
-        startTime,
-        endTime: Date.now()
-      };
-
-      const streamResult = streamProcessor.processResults(allResults, debridResults, allErrors, finalStats);
-      const allStreams = [...streamResult.streams, ...streamResult.statusStreams];
-      
-      res.end(`data: ${JSON.stringify({ streams: allStreams })}\n\n`);
-    } else {
-      const finalStats: SearchStats = {
-        totalIndexers: config.selectedIndexerIds.length,
-        completedIndexers: stats.completed,
-        failedIndexers: stats.failed,
-        totalResults: allResults.length,
-        debridResolved: 0,
-        startTime,
-        endTime: Date.now()
-      };
-
-      const debridResults = new Map<string, any>();
-      const streamResult = streamProcessor.processResults(allResults, debridResults, allErrors, finalStats);
-      const allStreams = [...streamResult.streams, ...streamResult.statusStreams];
-      
-      res.end(`data: ${JSON.stringify({ streams: allStreams })}\n\n`);
     }
+
+    const finalStats: SearchStats = {
+      totalIndexers: config.selectedIndexerIds.length,
+      completedIndexers: stats.completed,
+      failedIndexers: stats.failed,
+      totalResults: allResults.length,
+      debridResolved,
+      startTime,
+      endTime: Date.now()
+    };
+
+    const streamResult = streamProcessor.processResults(allResults, debridResults, allErrors, finalStats);
+    const allStreams = [...streamResult.streams, ...streamResult.statusStreams];
+
+    if (useSSE) {
+      return res.end(`data: ${JSON.stringify({ streams: allStreams })}\n\n`, 'utf8');
+    }
+
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    return res.json({ streams: allStreams });
   } catch (error) {
     console.error('Stream error:', error);
-    res.status(500).end(`data: ${JSON.stringify({ 
+    const errorPayload = {
       streams: [{
         name: '❌ Erreur serveur',
         title: 'Erreur interne',
         description: error instanceof Error ? error.message : 'Erreur inconnue'
-      }] 
-    })}\n\n`);
+      }]
+    };
+    if (res.headersSent) {
+      return res.end(`data: ${JSON.stringify(errorPayload)}\n\n`, 'utf8');
+    }
+    return res.status(500).json(errorPayload);
   }
 }
 
@@ -329,6 +350,17 @@ app.get('/stream/:type/:id.json', async (req: Request, res: Response) => {
   await handleStreamRequest(req, res, currentConfig);
 });
 
+// Standard stremio-addon-sdk convention: /<encodedConfig>/stream/<type>/<id>.json
+app.get('/:encodedConfig/stream/:type/:id.json', async (req: Request, res: Response) => {
+  const decoded = await decodeConfig(req.params.encodedConfig);
+  if (decoded && validateConfig(decoded)) {
+    await handleStreamRequest(req, res, decoded);
+  } else {
+    res.status(400).json({ streams: [], error: 'Invalid configuration' });
+  }
+});
+
+// Backward compatibility: /manifest.json/<encodedConfig>/stream/<type>/<id>.json
 app.get('/manifest.json/:encodedConfig/stream/:type/:id.json', async (req: Request, res: Response) => {
   const decoded = await decodeConfig(req.params.encodedConfig);
   if (decoded && validateConfig(decoded)) {
