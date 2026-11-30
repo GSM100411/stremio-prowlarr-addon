@@ -15,6 +15,6 @@ services:
         fromService:
           type: web
           name: stremio-prowlarr-addon
-          property: host
+          property: url
     healthCheckPath: /manifest.json
     autoDeploy: true

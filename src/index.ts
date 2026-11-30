@@ -85,7 +85,12 @@ app.post('/configure/manifest-url', async (req: Request, res: Response) => {
 
     const proto = req.get('x-forwarded-proto') || req.protocol;
     const host = req.get('host');
-    const baseUrl = BASE_URL || `${proto}://${host}`.replace(/\/$/, '');
+    let baseUrl = BASE_URL || `${proto}://${host}`;
+    // Ensure baseUrl has protocol
+    if (!/^https?:\/\//i.test(baseUrl)) {
+      baseUrl = `${proto}://${baseUrl}`;
+    }
+    baseUrl = baseUrl.replace(/\/$/, '');
     const manifestUrl = await generateManifestUrl(baseUrl, config);
     const stremioUrl = generateStremioInstallUrl(manifestUrl);
     
