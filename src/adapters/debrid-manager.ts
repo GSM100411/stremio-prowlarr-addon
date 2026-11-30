@@ -1,5 +1,6 @@
 import { StreamThruAdapter } from './streamthru-adapter';
 import { DecypharrAdapter } from './decypharr-adapter';
+import { DirectDebridAdapter } from './direct-debrid-adapter';
 import {
   DebridConfig,
   StreamThruConfig,
@@ -12,6 +13,7 @@ import {
 export class DebridManager {
   private streamthru?: StreamThruAdapter;
   private decypharr?: DecypharrAdapter;
+  private direct?: DirectDebridAdapter;
   private config: DebridConfig;
   private currentWrapper: DebridWrapperType = 'none';
 
@@ -27,12 +29,16 @@ export class DebridManager {
     if (this.config.decypharr) {
       this.decypharr = new DecypharrAdapter(this.config.decypharr);
     }
+    if (this.config.direct && this.config.direct.apiKey) {
+      this.direct = new DirectDebridAdapter(this.config.direct);
+    }
     this.currentWrapper = this.config.type as DebridWrapperType;
   }
 
   async testAllConnections(): Promise<{
     streamthru?: { success: boolean; message: string };
     decypharr?: { success: boolean; message: string };
+    direct?: { success: boolean; message: string };
   }> {
     const results: any = {};
     
@@ -41,6 +47,9 @@ export class DebridManager {
     }
     if (this.decypharr) {
       results.decypharr = await this.decypharr.testConnection();
+    }
+    if (this.direct) {
+      results.direct = await this.direct.testConnection();
     }
     
     return results;
@@ -65,6 +74,14 @@ export class DebridManager {
       }
     }
 
+    if (this.currentWrapper === 'direct' && this.direct) {
+      try {
+        return await this.direct.resolveFromProwlarr(result);
+      } catch (error) {
+        errors.push(`Direct: ${error instanceof Error ? error.message : error}`);
+      }
+    }
+
     if (this.currentWrapper === 'both') {
       if (this.streamthru) {
         try {
@@ -80,6 +97,13 @@ export class DebridManager {
           errors.push(`Decypharr: ${error instanceof Error ? error.message : error}`);
         }
       }
+      if (this.direct) {
+        try {
+          return await this.direct.resolveFromProwlarr(result);
+        } catch (error) {
+          errors.push(`Direct: ${error instanceof Error ? error.message : error}`);
+        }
+      }
     }
 
     if (errors.length > 0) {
@@ -87,6 +111,45 @@ export class DebridManager {
     }
 
     return null;
+  }
+
+  /**
+   * Batch cache availability check. Only the direct (Real-Debrid/AllDebrid/
+   * TorBox/Premiumize) wrapper exposes a true batch endpoint; StreamThru and
+   * Decypharr are checked per-hash in parallel.
+   */
+  async checkCacheBatch(hashes: string[]): Promise<Map<string, boolean>> {
+    if (this.direct && (this.currentWrapper === 'direct' || this.currentWrapper === 'both')) {
+      return this.direct.checkCacheBatch(hashes);
+    }
+
+    const map = new Map<string, boolean>();
+    const unique = Array.from(new Set(hashes.filter(h => /^[a-f0-9]{40}$/i.test(h))));
+    const limit = unique.slice(0, 60);
+
+    const run = async (hash: string) => {
+      try {
+        const res = await this.checkCache(hash);
+        if (res?.cached) map.set(hash, true);
+      } catch {
+        // ignore individual failures
+      }
+    };
+
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(6, limit.length) }, async () => {
+      while (cursor < limit.length) {
+        const hash = limit[cursor++];
+        await run(hash);
+      }
+    });
+    await Promise.all(workers);
+
+    return map;
+  }
+
+  isDirectMode(): boolean {
+    return (this.currentWrapper === 'direct' || this.currentWrapper === 'both') && !!this.direct;
   }
 
   async checkCache(infoHash: string): Promise<{ cached: boolean; debridService?: string }> {
@@ -135,6 +198,12 @@ export class DebridManager {
     } else if (config.decypharr && !this.decypharr) {
       this.decypharr = new DecypharrAdapter(config.decypharr);
     }
+
+    if (config.direct && config.direct.apiKey) {
+      this.direct = new DirectDebridAdapter(config.direct);
+    } else {
+      this.direct = undefined;
+    }
   }
 
   getConfig(): DebridConfig {
@@ -145,6 +214,7 @@ export class DebridManager {
     return this.currentWrapper !== 'none' && 
       ((this.currentWrapper === 'streamthru' && !!this.streamthru) ||
        (this.currentWrapper === 'decypharr' && !!this.decypharr) ||
-       (this.currentWrapper === 'both' && (!!this.streamthru || !!this.decypharr)));
+       (this.currentWrapper === 'direct' && !!this.direct) ||
+       (this.currentWrapper === 'both' && (!!this.streamthru || !!this.decypharr || !!this.direct)));
   }
 }

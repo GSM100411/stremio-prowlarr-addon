@@ -215,6 +215,10 @@
           <label for="direct-apikey">Clé API</label>
           <input type="password" id="direct-apikey" placeholder="Clé API du service choisi">
         </div>
+        <div class="btn-group">
+          <button class="btn btn-outline" id="btn-test-direct">🔍 Tester le service direct</button>
+        </div>
+        <div id="direct-result" class="result-box"></div>
       </div>
 
       <div class="tab-panel" id="panel-none">
@@ -330,6 +334,8 @@
 
     const directService = document.getElementById('direct-service');
     const directApiKey = document.getElementById('direct-apikey');
+    const btnTestDirect = document.getElementById('btn-test-direct');
+    const directResult = document.getElementById('direct-result');
 
     const sortField = document.getElementById('sort-field');
     const sortOrder = document.getElementById('sort-order');
@@ -601,8 +607,9 @@
 
     // Debrid tests
     async function testDebrid(type, config) {
-      const btn = type === 'streamthru' ? btnTestStreamthru : btnTestDecypharr;
-      const resultEl = type === 'streamthru' ? streamthruResult : decypharrResult;
+      const btn = type === 'streamthru' ? btnTestStreamthru : type === 'decypharr' ? btnTestDecypharr : btnTestDirect;
+      const resultEl = type === 'streamthru' ? streamthruResult : type === 'decypharr' ? decypharrResult : directResult;
+      const label = type === 'streamthru' ? '🔍 Tester StreamThru' : type === 'decypharr' ? '🔍 Tester Decypharr' : '🔍 Tester le service direct';
       
       btn.disabled = true;
       btn.innerHTML = '<span>⏳</span> Test en cours...';
@@ -613,7 +620,12 @@
         const response = await fetch('/api/test-debrid', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ type, streamthru: type === 'streamthru' ? config : undefined, decypharr: type === 'decypharr' ? config : undefined })
+          body: JSON.stringify({
+            type,
+            streamthru: type === 'streamthru' ? config : undefined,
+            decypharr: type === 'decypharr' ? config : undefined,
+            direct: type === 'direct' ? config : undefined
+          })
         });
         const data = await response.json();
         
@@ -631,7 +643,7 @@
         showToast('Erreur de test', 'error');
       } finally {
         btn.disabled = false;
-        btn.innerHTML = type === 'streamthru' ? '🔍 Tester StreamThru' : '🔍 Tester Decypharr';
+        btn.innerHTML = label;
       }
     }
 
@@ -641,6 +653,10 @@
 
     btnTestDecypharr.addEventListener('click', () => {
       testDebrid('decypharr', { url: dcUrl.value, token: dcToken.value, preferCached: dcPreferCached.checked });
+    });
+
+    btnTestDirect.addEventListener('click', () => {
+      testDebrid('direct', { service: directService.value, apiKey: directApiKey.value });
     });
 
     // Event listeners for config changes

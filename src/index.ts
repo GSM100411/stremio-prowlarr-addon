@@ -2,8 +2,10 @@ import express, { Request, Response, NextFunction } from 'express';
 import path from 'path';
 import cors from 'cors';
 import { ProwlarrClient } from './clients/prowlarr-client';
+import { resolveMetadata } from './clients/metadata-client';
 import { DebridManager } from './adapters/debrid-manager';
 import { StreamProcessor } from './stream-engine/stream-processor';
+import { selectMatchingResults } from './stream-engine/title-filter';
 import {
   AddonConfig,
   ManifestConfig,
@@ -169,10 +171,11 @@ app.post('/api/test-prowlarr', async (req: Request, res: Response) => {
 
 app.post('/api/test-debrid', async (req: Request, res: Response) => {
   try {
-    const { type, streamthru, decypharr } = req.body;
+    const { type, streamthru, decypharr, direct } = req.body;
     const config: any = { type };
     if (streamthru) config.streamthru = streamthru;
     if (decypharr) config.decypharr = decypharr;
+    if (direct) config.direct = direct;
     
     const manager = new DebridManager(config);
     const results = await manager.testAllConnections();
@@ -184,6 +187,12 @@ app.post('/api/test-debrid', async (req: Request, res: Response) => {
 
 async function handleStreamRequest(req: Request, res: Response, config: AddonConfig): Promise<Response | void> {
   try {
+    // Build request-scoped services from the decoded config so concurrent
+    // requests with different configs never share (or clobber) state.
+    const prowlarrClient = new ProwlarrClient(config.prowlarr);
+    const debridManager = new DebridManager(config.debrid);
+    const streamProcessor = new StreamProcessor(config.sorting, config.filtering);
+
     const { type, id } = req.params;
     const { season, episode } = req.query;
 
@@ -193,13 +202,26 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
 
     const imdbId = id.startsWith('tt') ? id : undefined;
     const kitsuId = id.startsWith('kitsu:') ? id : undefined;
+    const mediaType = type as 'movie' | 'series';
+    const seasonNum = season ? parseInt(season as string, 10) : undefined;
+    const episodeNum = episode ? parseInt(episode as string, 10) : undefined;
+
+    // Resolve the title/year so Prowlarr can search by text and so we can
+    // strictly discard results that belong to another movie/show.
+    const meta = await resolveMetadata(id, mediaType);
+    if (meta) {
+      console.log(`[stream] ${mediaType}:${id} -> "${meta.title}"${meta.year ? ` (${meta.year})` : ''}`);
+    } else {
+      console.warn(`[stream] Metadata unresolved for ${mediaType}:${id}`);
+    }
 
     const searchParams: ProwlarrSearchParams = {
-      type: type as 'movie' | 'series',
+      type: mediaType,
+      query: meta?.title,
       imdbId,
       kitsuId,
-      season: season ? parseInt(season as string) : undefined,
-      episode: episode ? parseInt(episode as string) : undefined,
+      season: seasonNum,
+      episode: episodeNum,
       limit: 100,
       indexerIds: config.selectedIndexerIds.length > 0 ? config.selectedIndexerIds : undefined
     };
@@ -210,6 +232,19 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
           name: '⚠️ Configuration requise',
           title: 'Aucun indexeur sélectionné',
           description: 'Configurez l\'addon pour sélectionner des indexeurs Prowlarr'
+        }]
+      });
+    }
+
+    // Without a resolved title we cannot verify what we are searching for and
+    // Prowlarr would return a flood of unrelated recent releases. Refuse to
+    // show unverifiable results instead.
+    if (!meta) {
+      return res.json({
+        streams: [{
+          name: '⚠️ Métadonnées introuvables',
+          title: `Impossible d'identifier ${id}`,
+          description: 'Cet ID n\'a pas de métadonnées (Cinemeta/Kitsu). Vérifiez qu\'il existe pour éviter des résultats erronés.'
         }]
       });
     }
@@ -260,11 +295,42 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
       }
     );
 
-    allResults = results;
     allErrors = errors;
-    totalResults = stats.totalResults;
 
-    if (allResults.length === 0 && allErrors.length > 0) {
+    // Sanitize: drop malformed results (missing title / no playable source)
+    // and de-duplicate identical torrents across indexers.
+    const seen = new Set<string>();
+    const sanitized = results.filter(r => {
+      if (!r || typeof r.title !== 'string' || r.title.trim().length === 0) return false;
+      if (!r.infoHash && !r.magnetUrl && !r.grabUrl) return false;
+      const key = (r.infoHash || r.guid || r.title).toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+
+    // Strict title/year/episode filtering against resolved metadata so that
+    // unrelated releases (e.g. "Whalefall" when asking for "The Odyssey")
+    // never reach the client.
+    let filtered = sanitized;
+    if (meta) {
+      const selection = selectMatchingResults(sanitized, {
+        title: meta.title,
+        year: meta.year,
+        type: mediaType,
+        season: seasonNum,
+        episode: episodeNum
+      });
+      filtered = selection.matches;
+      console.log(
+        `[stream] title filter: ${sanitized.length} -> ${filtered.length} (fallback=${selection.usedFallback})`
+      );
+    }
+
+    allResults = filtered;
+    totalResults = allResults.length;
+
+    if (sanitized.length === 0 && allErrors.length > 0) {
       const errorStreams = allErrors.map(e => ({
         name: `❌ ${e.indexerName}`,
         title: `${e.indexerName} - Erreur`,
@@ -276,39 +342,89 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
       return res.json({ streams: errorStreams });
     }
 
+    if (allResults.length === 0) {
+      const message = meta
+        ? `Aucun résultat correspondant à "${meta.title}"${meta.year ? ` (${meta.year})` : ''}`
+        : 'Aucun résultat trouvé';
+      const payload = {
+        streams: [{
+          name: '🔍 Aucun résultat',
+          title: message,
+          description: 'Essayez d\'autres indexeurs ou vérifiez votre configuration'
+        }]
+      };
+      if (useSSE) {
+        return res.end(`data: ${JSON.stringify(payload)}\n\n`, 'utf8');
+      }
+      return res.json(payload);
+    }
+
     const debridResults = new Map<string, any>();
 
     if (debridManager.isConfigured() && allResults.length > 0) {
+      const candidates = allResults.filter(r => r.infoHash || r.magnetUrl || r.grabUrl);
+      let toDebrid = candidates.slice(0, 50);
+
+      if (debridManager.isDirectMode()) {
+        // Cache-first: only resolve torrents already cached on the debrid
+        // service (fast) instead of downloading the whole catalog.
+        const hashes = candidates
+          .map(r => r.infoHash)
+          .filter((h): h is string => !!h);
+        let cachedMap = new Map<string, boolean>();
+        try {
+          cachedMap = await debridManager.checkCacheBatch(hashes);
+        } catch (error) {
+          console.warn('[debrid] cache batch failed:', error);
+        }
+
+        if (cachedMap.size > 0) {
+          const cached = candidates.filter(r => r.infoHash && cachedMap.get(r.infoHash) === true);
+          toDebrid = (cached.length > 0 ? cached : candidates.slice(0, 8)).slice(0, 40);
+        } else {
+          toDebrid = candidates.slice(0, 8);
+        }
+      }
+
       const debridProgress: StatusStream = {
         name: '🔄 Débridage en cours',
-        description: `Résolution de ${Math.min(allResults.length, 50)} flux...`,
+        description: `Résolution de ${toDebrid.length} flux...`,
         type: 'progress'
       };
       sendProgress([debridProgress]);
 
-      const toDebrid = allResults.slice(0, 50);
+      let processed = 0;
+      let cursor = 0;
+      const concurrency = debridManager.isDirectMode() ? 3 : 4;
 
-      for (let i = 0; i < toDebrid.length; i++) {
-        const result = toDebrid[i];
-        try {
-          const debridResult = await debridManager.resolve(result);
-          if (debridResult) {
-            debridResults.set(`${result.indexerId}:${result.guid || result.title}`, debridResult);
-            debridResolved++;
+      const worker = async () => {
+        while (cursor < toDebrid.length) {
+          const result = toDebrid[cursor++];
+          try {
+            const debridResult = await debridManager.resolve(result);
+            if (debridResult) {
+              debridResults.set(`${result.indexerId}:${result.guid || result.title}`, debridResult);
+              debridResolved++;
+            }
+          } catch (error) {
+            console.warn(`Debrid failed for ${result.title}:`, error);
           }
-        } catch (error) {
-          console.warn(`Debrid failed for ${result.title}:`, error);
-        }
 
-        if (useSSE && (i % 5 === 0 || i === toDebrid.length - 1)) {
-          const progress: StatusStream = {
-            name: '🔄 Débridage en cours',
-            description: `Résolu: ${debridResolved}/${i + 1} • ${result.indexer || 'indexer'}`,
-            type: 'progress'
-          };
-          sendProgress([progress]);
+          processed++;
+          if (useSSE && (processed % 5 === 0 || processed === toDebrid.length)) {
+            const progress: StatusStream = {
+              name: '🔄 Débridage en cours',
+              description: `Résolu: ${debridResolved}/${processed}`,
+              type: 'progress'
+            };
+            sendProgress([progress]);
+          }
         }
-      }
+      };
+
+      await Promise.all(
+        Array.from({ length: Math.min(concurrency, toDebrid.length) }, () => worker())
+      );
     }
 
     const finalStats: SearchStats = {

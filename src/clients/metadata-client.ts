@@ -1,0 +1,120 @@
+import axios from 'axios';
+
+export interface ResolvedMeta {
+  title: string;
+  year?: number;
+  type: 'movie' | 'series';
+  source: 'cinemeta' | 'imdbapi' | 'kitsu';
+}
+
+const CINEMETA_BASE = 'https://v3-cinemeta.strem.io';
+const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const cache = new Map<string, { value: ResolvedMeta | null; expires: number }>();
+
+function parseYear(input?: string | number): number | undefined {
+  if (input === undefined || input === null) return undefined;
+  const match = String(input).match(/(19|20)\d{2}/);
+  if (!match) return undefined;
+  const year = parseInt(match[0], 10);
+  return year >= 1870 && year <= 2100 ? year : undefined;
+}
+
+async function fromCinemeta(id: string, type: 'movie' | 'series'): Promise<ResolvedMeta | null> {
+  const mediaType = type === 'series' ? 'series' : 'movie';
+  const url = `${CINEMETA_BASE}/meta/${mediaType}/${encodeURIComponent(id)}.json`;
+  const response = await axios.get(url, {
+    timeout: 4500,
+    headers: { Accept: 'application/json' },
+    maxRedirects: 5
+  });
+  const meta = response.data?.meta;
+  const title = typeof meta?.name === 'string' ? meta.name.trim() : '';
+  if (!title) return null;
+  return { title, year: parseYear(meta.year ?? meta.releaseInfo), type, source: 'cinemeta' };
+}
+
+async function fromImdbApi(id: string, type: 'movie' | 'series'): Promise<ResolvedMeta | null> {
+  const url = `https://api.imdbapi.dev/titles/${encodeURIComponent(id)}`;
+  const response = await axios.get(url, {
+    timeout: 4500,
+    headers: { Accept: 'application/json' }
+  });
+  const data = response.data;
+  const title = typeof data?.title === 'string'
+    ? data.title.trim()
+    : typeof data?.primaryTitle === 'string'
+      ? data.primaryTitle.trim()
+      : '';
+  if (!title) return null;
+  return {
+    title,
+    year: parseYear(data.startYear ?? data.year),
+    type,
+    source: 'imdbapi'
+  };
+}
+
+async function fromKitsu(id: string): Promise<ResolvedMeta | null> {
+  const numeric = id.replace(/^kitsu:/i, '');
+  if (!/^\d+$/.test(numeric)) return null;
+  const url = `https://kitsu.io/api/edge/anime/${numeric}`;
+  const response = await axios.get(url, {
+    timeout: 4500,
+    headers: { Accept: 'application/vnd.api+json' }
+  });
+  const attrs = response.data?.data?.attributes;
+  if (!attrs) return null;
+  const title = String(
+    attrs.titles?.en || attrs.canonicalTitle || attrs.titles?.en_jp || attrs.slug || ''
+  ).trim();
+  if (!title) return null;
+  return {
+    title,
+    year: parseYear(attrs.startDate),
+    type: 'series',
+    source: 'kitsu'
+  };
+}
+
+export async function resolveMetadata(
+  id: string,
+  type: 'movie' | 'series'
+): Promise<ResolvedMeta | null> {
+  const key = `${type}:${id}`;
+  const cached = cache.get(key);
+  if (cached && cached.expires > Date.now()) {
+    return cached.value;
+  }
+
+  let result: ResolvedMeta | null = null;
+  const attempts: Array<() => Promise<ResolvedMeta | null>> = [];
+
+  if (/^kitsu:/i.test(id)) {
+    attempts.push(() => fromKitsu(id));
+  } else {
+    attempts.push(() => fromCinemeta(id, type));
+    attempts.push(() => fromImdbApi(id, type));
+  }
+
+  for (const attempt of attempts) {
+    try {
+      const resolved = await attempt();
+      if (resolved) {
+        result = resolved;
+        break;
+      }
+    } catch (error) {
+      console.warn(
+        `[metadata] source failed for ${type}:${id}:`,
+        error instanceof Error ? error.message : error
+      );
+    }
+  }
+
+  if (!result) {
+    console.warn(`[metadata] no metadata found for ${type}:${id}`);
+  }
+
+  cache.set(key, { value: result, expires: Date.now() + CACHE_TTL_MS });
+  return result;
+}
