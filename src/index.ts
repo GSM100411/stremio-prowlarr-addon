@@ -30,6 +30,18 @@ app.use(cors({
   credentials: false
 }));
 
+// Request logging middleware
+app.use((req: Request, res: Response, next: NextFunction) => {
+  const start = Date.now();
+  const sanitizedUrl = req.originalUrl.replace(/apiKey=([^&]+)/gi, 'apiKey=***').replace(/token=([^&]+)/gi, 'token=***');
+  console.log(`[${new Date().toISOString()}] ${req.method} ${sanitizedUrl} - IP: ${req.ip || req.socket.remoteAddress}`);
+  res.on('finish', () => {
+    const duration = Date.now() - start;
+    console.log(`[${new Date().toISOString()}] ${req.method} ${sanitizedUrl} - ${res.statusCode} (${duration}ms)`);
+  });
+  next();
+});
+
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(express.static(path.join(__dirname, '../public')));
@@ -155,7 +167,7 @@ app.post('/api/test-debrid', async (req: Request, res: Response) => {
   }
 });
 
-app.get('/stream/:type/:id.json', async (req: Request, res: Response) => {
+async function handleStreamRequest(req: Request, res: Response, config: AddonConfig): Promise<Response | void> {
   try {
     const { type, id } = req.params;
     const { season, episode } = req.query;
@@ -174,10 +186,10 @@ app.get('/stream/:type/:id.json', async (req: Request, res: Response) => {
       season: season ? parseInt(season as string) : undefined,
       episode: episode ? parseInt(episode as string) : undefined,
       limit: 100,
-      indexerIds: currentConfig.selectedIndexerIds.length > 0 ? currentConfig.selectedIndexerIds : undefined
+      indexerIds: config.selectedIndexerIds.length > 0 ? config.selectedIndexerIds : undefined
     };
 
-    if (currentConfig.selectedIndexerIds.length === 0) {
+    if (config.selectedIndexerIds.length === 0) {
       return res.json({
         streams: [{
           name: '⚠️ Configuration requise',
@@ -190,11 +202,8 @@ app.get('/stream/:type/:id.json', async (req: Request, res: Response) => {
     const startTime = Date.now();
     let allResults: any[] = [];
     let allErrors: IndexerError[] = [];
-    let completedIndexers = 0;
     let totalResults = 0;
     let debridResolved = 0;
-
-    const progressStreams: StatusStream[] = [];
 
     const sendProgress = (streams: (StremioStream | StatusStream)[]) => {
       res.write(`data: ${JSON.stringify({ streams })}\n\n`);
@@ -207,18 +216,17 @@ app.get('/stream/:type/:id.json', async (req: Request, res: Response) => {
 
     const initialProgress: StatusStream = {
       name: '🔍 Démarrage de la recherche...',
-      description: `Interrogation de ${currentConfig.selectedIndexerIds.length} indexeur(s)`,
+      description: `Interrogation de ${config.selectedIndexerIds.length} indexeur(s)`,
       type: 'progress'
     };
     sendProgress([initialProgress]);
 
     const { allResults: results, errors, stats } = await prowlarrClient.searchAllIndexersParallel(
       searchParams,
-      currentConfig.selectedIndexerIds,
+      config.selectedIndexerIds,
       4,
       15000,
       (completed, total, indexerName) => {
-        completedIndexers = completed;
         const progress: StatusStream = {
           name: `📊 Progression: ${completed}/${total}`,
           description: `✅ ${indexerName} terminé • ${totalResults} flux au total`,
@@ -275,7 +283,7 @@ app.get('/stream/:type/:id.json', async (req: Request, res: Response) => {
       }
 
       const finalStats: SearchStats = {
-        totalIndexers: currentConfig.selectedIndexerIds.length,
+        totalIndexers: config.selectedIndexerIds.length,
         completedIndexers: stats.completed,
         failedIndexers: stats.failed,
         totalResults: allResults.length,
@@ -290,7 +298,7 @@ app.get('/stream/:type/:id.json', async (req: Request, res: Response) => {
       res.end(`data: ${JSON.stringify({ streams: allStreams })}\n\n`);
     } else {
       const finalStats: SearchStats = {
-        totalIndexers: currentConfig.selectedIndexerIds.length,
+        totalIndexers: config.selectedIndexerIds.length,
         completedIndexers: stats.completed,
         failedIndexers: stats.failed,
         totalResults: allResults.length,
@@ -314,6 +322,19 @@ app.get('/stream/:type/:id.json', async (req: Request, res: Response) => {
         description: error instanceof Error ? error.message : 'Erreur inconnue'
       }] 
     })}\n\n`);
+  }
+}
+
+app.get('/stream/:type/:id.json', async (req: Request, res: Response) => {
+  await handleStreamRequest(req, res, currentConfig);
+});
+
+app.get('/manifest.json/:encodedConfig/stream/:type/:id.json', async (req: Request, res: Response) => {
+  const decoded = await decodeConfig(req.params.encodedConfig);
+  if (decoded && validateConfig(decoded)) {
+    await handleStreamRequest(req, res, decoded);
+  } else {
+    res.status(400).json({ streams: [], error: 'Invalid configuration' });
   }
 });
 
