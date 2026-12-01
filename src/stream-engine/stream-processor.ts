@@ -173,14 +173,23 @@ export class StreamProcessor {
   }
 
   private applyFilters(results: Array<ProwlarrSearchResult & { debrid?: DebridResult; qualityInfo: QualityInfo; indexerName: string }>): typeof results {
+    // "Hide unresolved" only makes sense if we actually have resolved streams
+    // to show. If debrid returned nothing for every result, hiding them would
+    // produce an empty list, so we fall back to showing raw torrents.
+    const anyResolved = results.some(r => !!r.debrid);
+
     return results.filter(r => {
-      if (this.filterConfig.hideNoSeeders && (r.seeders ?? 0) === 0) {
+      if (this.filterConfig.hideNoSeeders && typeof r.seeders === 'number' && r.seeders === 0) {
         return false;
       }
-      if (this.filterConfig.hideUnresolved && !r.debrid) {
+      if (this.filterConfig.hideUnresolved && anyResolved && !r.debrid) {
         return false;
       }
-      if (this.filterConfig.minSeeders && (r.seeders ?? 0) < this.filterConfig.minSeeders) {
+      if (
+        this.filterConfig.minSeeders &&
+        typeof r.seeders === 'number' &&
+        r.seeders < this.filterConfig.minSeeders
+      ) {
         return false;
       }
       if (this.filterConfig.maxSizeGB && r.size > this.filterConfig.maxSizeGB * 1024 * 1024 * 1024) {

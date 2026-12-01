@@ -115,6 +115,10 @@ export async function resolveMetadata(
     console.warn(`[metadata] no metadata found for ${type}:${id}`);
   }
 
-  cache.set(key, { value: result, expires: Date.now() + CACHE_TTL_MS });
+  // Cache successful lookups for 6h, but only cache failures briefly so a
+  // transient network error on Render doesn't disable title resolution for
+  // hours (which would silently skip strict filtering).
+  const ttl = result ? CACHE_TTL_MS : 5 * 60 * 1000;
+  cache.set(key, { value: result, expires: Date.now() + ttl });
   return result;
 }

@@ -157,9 +157,13 @@ export class ProwlarrClient {
         };
       }
 
+      const message =
+        response.status === 400
+          ? 'HTTP 400 — indexeur désactivé/invalide ou recherche refusée'
+          : `Search returned ${response.status}`;
       return {
         results: [],
-        error: this.createIndexerError(indexerId, 'unknown', `Search returned ${response.status}`)
+        error: this.createIndexerError(indexerId, 'unknown', message)
       };
     } catch (error: unknown) {
       clearTimeout(timeoutId);
@@ -217,51 +221,52 @@ export class ProwlarrClient {
     allResults: ProwlarrSearchResult[];
     errors: IndexerError[];
     stats: { completed: number; failed: number; totalResults: number };
+    perIndexer: Array<{ id: number; name: string; count: number; error?: string }>;
   }> {
     const allResults: ProwlarrSearchResult[] = [];
     const errors: IndexerError[] = [];
-    let completed = 0;
+    const perIndexer: Array<{ id: number; name: string; count: number; error?: string }> = [];
     const total = indexerIds.length;
+    let completed = 0;
 
-    const queue = [...indexerIds];
-    const running: Promise<void>[] = [];
+    // Reuse the cached indexer-name map so error labels and progress messages
+    // show real names ("1337x") instead of "Indexer 12".
+    let nameMap = new Map<number, string>();
+    try {
+      nameMap = await this.getIndexerNameMap();
+    } catch {
+      // fall back to generic names
+    }
 
-    const processNext = async () => {
-      if (queue.length === 0) return;
-      
-      const indexerId = queue.shift()!;
-      const indexer = await this.getIndexerById(indexerId);
-      const indexerName = indexer?.name || `ID:${indexerId}`;
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < indexerIds.length) {
+        const indexerId = indexerIds[cursor++];
+        const indexerName = nameMap.get(indexerId) || `Indexer ${indexerId}`;
 
-      const promise = this.searchByIndexer(params, indexerId, timeoutPerIndexer)
-        .then(({ results, error }) => {
-          if (results.length > 0) {
-            allResults.push(...results);
+        const { results, error } = await this.searchByIndexer(params, indexerId, timeoutPerIndexer);
+
+        if (error) {
+          error.indexerName = indexerName;
+          errors.push(error);
+          perIndexer.push({ id: indexerId, name: indexerName, count: 0, error: error.message });
+          console.warn(`[prowlarr] indexer "${indexerName}" (#${indexerId}) failed: ${error.message}`);
+        } else {
+          allResults.push(...results);
+          perIndexer.push({ id: indexerId, name: indexerName, count: results.length });
+          if (results.length === 0) {
+            console.warn(`[prowlarr] indexer "${indexerName}" (#${indexerId}) returned 0 results`);
           }
-          if (error) {
-            errors.push(error);
-          }
-        })
-        .finally(() => {
-          completed++;
-          onProgress?.(completed, total, indexerName);
-        });
+        }
 
-      running.push(promise);
-
-      if (running.length >= concurrency) {
-        await Promise.race(running);
-        const idx = running.findIndex(p => 
-          (p as any).__resolved === true
-        );
-        if (idx >= 0) running.splice(idx, 1);
+        completed++;
+        onProgress?.(completed, total, indexerName);
       }
-
-      return processNext();
     };
 
-    await Promise.all(Array.from({ length: Math.min(concurrency, total) }, () => processNext()));
-    await Promise.all(running);
+    await Promise.all(
+      Array.from({ length: Math.min(Math.max(concurrency, 1), total || 1) }, () => worker())
+    );
 
     return {
       allResults,
@@ -270,7 +275,8 @@ export class ProwlarrClient {
         completed: completed - errors.length,
         failed: errors.length,
         totalResults: allResults.length
-      }
+      },
+      perIndexer
     };
   }
 

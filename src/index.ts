@@ -17,7 +17,7 @@ import {
   StatusStream,
   StreamResult
 } from './types';
-import { decodeConfig, validateConfig, getDefaultConfig, encodeConfig, generateStremioInstallUrl, generateManifestUrl } from './utils/config-encoder';
+import { decodeConfig, validateConfig, normalizeConfig, getDefaultConfig, encodeConfig, generateStremioInstallUrl, generateManifestUrl } from './utils/config-encoder';
 
 const app = express();
 app.set('trust proxy', 1);
@@ -58,7 +58,7 @@ function initializeServices(config: AddonConfig): void {
   currentConfig = config;
   prowlarrClient = new ProwlarrClient(config.prowlarr);
   debridManager = new DebridManager(config.debrid);
-  streamProcessor = new StreamProcessor(config.sorting, config.filtering);
+  streamProcessor = new StreamProcessor(config.sorting, config.filtering, config.display);
 }
 
 initializeServices(getDefaultConfig());
@@ -89,9 +89,10 @@ app.get('/manifest.json', (req: Request, res: Response) => {
 app.get('/:encodedConfig/manifest.json', async (req: Request, res: Response) => {
   const decoded = await decodeConfig(req.params.encodedConfig);
   if (decoded && validateConfig(decoded)) {
-    initializeServices(decoded);
+    const config = normalizeConfig(decoded);
+    initializeServices(config);
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.json(buildManifest(decoded));
+    res.json(buildManifest(config));
   } else {
     res.status(400).json({ error: 'Invalid configuration' });
   }
@@ -101,9 +102,10 @@ app.get('/:encodedConfig/manifest.json', async (req: Request, res: Response) => 
 app.get('/manifest.json/:encodedConfig', async (req: Request, res: Response) => {
   const decoded = await decodeConfig(req.params.encodedConfig);
   if (decoded && validateConfig(decoded)) {
-    initializeServices(decoded);
+    const config = normalizeConfig(decoded);
+    initializeServices(config);
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.json(buildManifest(decoded));
+    res.json(buildManifest(config));
   } else {
     res.status(400).json({ error: 'Invalid configuration' });
   }
@@ -137,7 +139,7 @@ app.post('/configure/manifest-url', async (req: Request, res: Response) => {
       baseUrl = `https://${baseUrl.replace(/^https?:\/\//i, '')}`;
     }
     
-    const manifestUrl = await generateManifestUrl(baseUrl, config);
+    const manifestUrl = await generateManifestUrl(baseUrl, normalizeConfig(config));
     const stremioUrl = generateStremioInstallUrl(manifestUrl);
     
     console.log('[manifest-url] baseUrl:', baseUrl, 'manifestUrl:', manifestUrl);
@@ -281,15 +283,16 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
       });
     }
 
-    // Without a resolved title we cannot verify what we are searching for and
-    // Prowlarr would return a flood of unrelated recent releases. Refuse to
-    // show unverifiable results instead.
-    if (!meta) {
+    // Metadata can fail (Cinemeta/imdbapi/Kitsu unreachable or timeout). As
+    // long as we still have a usable id we search anyway and skip the strict
+    // title filter instead of returning an empty list.
+    const canSearch = !!meta || !!imdbId || !!kitsuId;
+    if (!canSearch) {
       return res.json({
         streams: [{
           name: '⚠️ Métadonnées introuvables',
           title: `Impossible d'identifier ${baseId}`,
-          description: 'Cet ID n\'a pas de métadonnées (Cinemeta/Kitsu). Vérifiez qu\'il existe pour éviter des résultats erronés.'
+          description: 'Aucune source de métadonnées (Cinemeta/imdbapi/Kitsu) ni identifiant exploitable.'
         }]
       });
     }
@@ -327,7 +330,7 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
     const { allResults: results, errors, stats } = await prowlarrClient.searchAllIndexersParallel(
       searchParams,
       config.selectedIndexerIds,
-      4,
+      6,
       15000,
       (completed, total, indexerName) => {
         if (!useSSE) return;
@@ -374,6 +377,10 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
       });
       filtered = selection.matches;
       usedFallback = selection.usedFallback;
+    } else {
+      console.warn(
+        `[stream] metadata unavailable for ${mediaType}:${baseId}; strict title filter skipped (searching by id)`
+      );
     }
 
     console.log(
@@ -385,27 +392,54 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
     allResults = filtered;
     totalResults = allResults.length;
 
-    if (sanitized.length === 0 && allErrors.length > 0) {
+    // No usable raw result: surface an explicit, actionable status instead of
+    // a silent empty list so the user can tell "all indexers failed" apart
+    // from "nothing found".
+    if (sanitized.length === 0) {
+      const total = config.selectedIndexerIds.length;
+      const allFailed = allErrors.length >= total && total > 0;
+      const header = allFailed
+        ? {
+            name: `❌ Aucun indexeur disponible (${allErrors.length}/${total})`,
+            description: 'Tous les indexeurs sélectionnés sont désactivés, en timeout ou refusent la recherche (HTTP 400). Vérifiez-les dans Prowlarr.',
+            type: 'error'
+          }
+        : {
+            name: '🔍 Aucun résultat',
+            description: `Les ${total} indexeurs interrogés n'ont renvoyé aucun torrent.`,
+            type: 'info'
+          };
+
       const errorStreams = allErrors.map(e => ({
         name: `❌ ${e.indexerName}`,
         title: `${e.indexerName} - Erreur`,
         description: `${e.message} (${e.errorType})`
       }));
+
+      console.warn(
+        `[stream] no raw results: indexers=${total} failed=${allErrors.length} | ` +
+        allErrors.map(e => `${e.indexerName}: ${e.message}`).join(' | ')
+      );
+
+      const payload = { streams: [header, ...errorStreams] };
       if (useSSE) {
-        return res.end(`data: ${JSON.stringify({ streams: errorStreams })}\n\n`, 'utf8');
+        return res.end(`data: ${JSON.stringify(payload)}\n\n`, 'utf8');
       }
-      return res.json({ streams: errorStreams });
+      return res.json(payload);
     }
 
     if (allResults.length === 0) {
       const message = meta
         ? `Aucun résultat correspondant à "${meta.title}"${meta.year ? ` (${meta.year})` : ''}`
         : 'Aucun résultat trouvé';
+      const description = meta
+        ? `${sanitized.length} torrent(s) récupéré(s) mais aucun ne correspond au titre/année/épisode (filtrage strict).`
+        : `${sanitized.length} torrent(s) récupéré(s) mais aucun n'a pu être conservé.`;
       const payload = {
         streams: [{
-          name: '🔍 Aucun résultat',
+          name: '🔍 Aucun résultat correspondant',
           title: message,
-          description: 'Essayez d\'autres indexeurs ou vérifiez votre configuration'
+          description
         }]
       };
       if (useSSE) {
@@ -417,7 +451,11 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
     const debridResults = new Map<string, any>();
 
     if (debridManager.isConfigured() && allResults.length > 0) {
-      const candidates = allResults.filter(r => r.infoHash || r.magnetUrl || r.grabUrl);
+      // Prefer popular torrents: they are far more likely to already be
+      // cached on the debrid service, so resolution is fast and succeeds.
+      const candidates = allResults
+        .filter(r => r.infoHash || r.magnetUrl || r.grabUrl)
+        .sort((a, b) => (b.seeders ?? 0) - (a.seeders ?? 0));
       let toDebrid = candidates.slice(0, 50);
 
       if (debridManager.isDirectMode()) {
@@ -482,6 +520,20 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
       );
     }
 
+    const debridWarnings: StatusStream[] = [];
+    if (debridManager.isConfigured() && allResults.length > 0 && debridResolved === 0) {
+      debridWarnings.push({
+        name: '⚠️ Débridage: 0 flux résolu',
+        description:
+          'Aucun torrent n\'a pu être résolu via le débrideur (non caché, abonnement expiré ou erreur API). ' +
+          'Affichage des torrents bruts à la place.',
+        type: 'error'
+      });
+      console.warn(
+        `[debrid] 0/${allResults.length} resolved — falling back to raw torrent streams for ${mediaType}:${baseId}`
+      );
+    }
+
     const finalStats: SearchStats = {
       totalIndexers: config.selectedIndexerIds.length,
       completedIndexers: stats.completed,
@@ -497,7 +549,7 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
     );
 
     const streamResult = streamProcessor.processResults(allResults, debridResults, allErrors, finalStats);
-    const allStreams = [...streamResult.streams, ...streamResult.statusStreams];
+    const allStreams = [...streamResult.streams, ...debridWarnings, ...streamResult.statusStreams];
 
     if (useSSE) {
       return res.end(`data: ${JSON.stringify({ streams: allStreams })}\n\n`, 'utf8');
@@ -529,7 +581,7 @@ app.get('/stream/:type/:id.json', async (req: Request, res: Response) => {
 app.get('/:encodedConfig/stream/:type/:id.json', async (req: Request, res: Response) => {
   const decoded = await decodeConfig(req.params.encodedConfig);
   if (decoded && validateConfig(decoded)) {
-    await handleStreamRequest(req, res, decoded);
+    await handleStreamRequest(req, res, normalizeConfig(decoded));
   } else {
     res.status(400).json({ streams: [], error: 'Invalid configuration' });
   }
@@ -539,7 +591,7 @@ app.get('/:encodedConfig/stream/:type/:id.json', async (req: Request, res: Respo
 app.get('/manifest.json/:encodedConfig/stream/:type/:id.json', async (req: Request, res: Response) => {
   const decoded = await decodeConfig(req.params.encodedConfig);
   if (decoded && validateConfig(decoded)) {
-    await handleStreamRequest(req, res, decoded);
+    await handleStreamRequest(req, res, normalizeConfig(decoded));
   } else {
     res.status(400).json({ streams: [], error: 'Invalid configuration' });
   }
