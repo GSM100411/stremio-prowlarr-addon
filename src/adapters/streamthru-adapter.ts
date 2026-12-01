@@ -144,21 +144,32 @@ export class StreamThruAdapter {
   }
 
   async checkCache(infoHash: string): Promise<{ cached: boolean; debridService: string }> {
-    try {
-      const response = await this.client.get<StreamThruStatusResponse>(
-        `/api/v1/cache/${infoHash}`
-      );
+    const fallback = { cached: false, debridService: this.config.debridService || 'unknown' };
+    const hash = infoHash ? String(infoHash).trim().toLowerCase() : '';
+    if (!/^[a-f0-9]{40}$/.test(hash)) return fallback;
 
-      if (response.status === 200) {
+    try {
+      const response = await this.client.get<StreamThruStatusResponse>(`/api/v1/cache/${hash}`);
+
+      if (response.status === 200 && response.data) {
         return {
           cached: response.data.cached === true,
           debridService: response.data.debridService || this.config.debridService || 'unknown'
         };
       }
 
-      return { cached: false, debridService: this.config.debridService || 'unknown' };
-    } catch {
-      return { cached: false, debridService: this.config.debridService || 'unknown' };
+      if (response.status === 401 || response.status === 403) {
+        console.warn('[debrid] StreamThru cache check unauthorized (401/403).');
+      } else if (response.status !== 404) {
+        console.warn(`[debrid] StreamThru cache check unexpected status ${response.status}.`);
+      }
+      return fallback;
+    } catch (error) {
+      console.warn(
+        `[debrid] StreamThru cache check failed for ${hash.slice(0, 8)}:`,
+        error instanceof Error ? error.message : error
+      );
+      return fallback;
     }
   }
 

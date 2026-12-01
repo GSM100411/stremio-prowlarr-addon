@@ -158,20 +158,30 @@ export class DecypharrAdapter {
   }
 
   async checkCache(infoHash: string): Promise<{ cached: boolean; debridService?: string }> {
-    try {
-      const response = await this.client.get<DecypharrStatusResponse>(
-        `/api/v1/cache/${infoHash}`
-      );
+    const hash = infoHash ? String(infoHash).trim().toLowerCase() : '';
+    if (!/^[a-f0-9]{40}$/.test(hash)) return { cached: false };
 
-      if (response.status === 200) {
+    try {
+      const response = await this.client.get<DecypharrStatusResponse>(`/api/v1/cache/${hash}`);
+
+      if (response.status === 200 && response.data) {
         return {
           cached: response.data.cached === true,
           debridService: response.data.debridService
         };
       }
 
+      if (response.status === 401 || response.status === 403) {
+        console.warn('[debrid] Decypharr cache check unauthorized (401/403).');
+      } else if (response.status !== 404) {
+        console.warn(`[debrid] Decypharr cache check unexpected status ${response.status}.`);
+      }
       return { cached: false };
-    } catch {
+    } catch (error) {
+      console.warn(
+        `[debrid] Decypharr cache check failed for ${hash.slice(0, 8)}:`,
+        error instanceof Error ? error.message : error
+      );
       return { cached: false };
     }
   }

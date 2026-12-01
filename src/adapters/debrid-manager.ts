@@ -124,15 +124,24 @@ export class DebridManager {
     }
 
     const map = new Map<string, boolean>();
-    const unique = Array.from(new Set(hashes.filter(h => /^[a-f0-9]{40}$/i.test(h))));
+    const unique = Array.from(
+      new Set(
+        hashes
+          .map(h => (h ? String(h).trim().toLowerCase() : ''))
+          .filter(h => /^[a-f0-9]{40}$/.test(h))
+      )
+    );
     const limit = unique.slice(0, 60);
 
     const run = async (hash: string) => {
       try {
         const res = await this.checkCache(hash);
         if (res?.cached) map.set(hash, true);
-      } catch {
-        // ignore individual failures
+      } catch (error) {
+        console.warn(
+          `[debrid] Cache check failed for ${hash.slice(0, 8)}:`,
+          error instanceof Error ? error.message : error
+        );
       }
     };
 
@@ -146,6 +155,11 @@ export class DebridManager {
     await Promise.all(workers);
 
     return map;
+  }
+
+  /** True when Real-Debrid's batch availability endpoint is known disabled. */
+  isInstantCacheDisabled(): boolean {
+    return DirectDebridAdapter.isInstantCacheDisabled();
   }
 
   isDirectMode(): boolean {

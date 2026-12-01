@@ -460,6 +460,12 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
     const debridResults = new Map<string, any>();
 
     if (debridManager.isConfigured() && allResults.length > 0) {
+      const hashOf = (r: { infoHash?: string; magnetUrl?: string }): string | undefined => {
+        if (r.infoHash && /^[a-f0-9]{40}$/i.test(r.infoHash)) return r.infoHash.toLowerCase();
+        const match = r.magnetUrl?.match(/urn:btih:([a-f0-9]{40})/i);
+        return match ? match[1].toLowerCase() : undefined;
+      };
+
       // Prefer popular torrents: they are far more likely to already be
       // cached on the debrid service, so resolution is fast and succeeds.
       const candidates = allResults
@@ -471,7 +477,7 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
         // Cache-first: only resolve torrents already cached on the debrid
         // service (fast) instead of downloading the whole catalog.
         const hashes = candidates
-          .map(r => r.infoHash)
+          .map(hashOf)
           .filter((h): h is string => !!h);
         let cachedMap = new Map<string, boolean>();
         try {
@@ -481,10 +487,34 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
         }
 
         if (cachedMap.size > 0) {
-          const cached = candidates.filter(r => r.infoHash && cachedMap.get(r.infoHash) === true);
-          toDebrid = (cached.length > 0 ? cached : candidates.slice(0, 20)).slice(0, 40);
+          const cached = candidates.filter(r => {
+            const hash = hashOf(r);
+            return hash ? cachedMap.get(hash) === true : false;
+          });
+          toDebrid = (cached.length > 0 ? cached : candidates.slice(0, 60)).slice(0, 60);
         } else {
-          toDebrid = candidates.slice(0, 20);
+          // No batch availability signal (e.g. Real-Debrid disabled
+          // /torrents/instantAvailability): actively probe a wider pool so
+          // cached torrents can still be discovered.
+          toDebrid = candidates.slice(0, 60);
+        }
+
+        if (debridManager.isInstantCacheDisabled()) {
+          // Keep discovering new cached torrents across requests: rank known
+          // cached hashes first, unknown next, known-uncached last (the adapter
+          // skips the latter without any network call).
+          const rank = (r: { infoHash?: string; magnetUrl?: string }): number => {
+            const hash = hashOf(r);
+            const known = hash ? cachedMap.get(hash) : undefined;
+            return known === true ? 0 : known === false ? 2 : 1;
+          };
+          const ranked = candidates.slice().sort((a, b) => rank(a) - rank(b));
+          toDebrid = ranked.slice(0, 60);
+          const knownCached = ranked.filter(r => rank(r) === 0).length;
+          console.log(
+            `[debrid] RD cache listing disabled; probing pool=${toDebrid.length} ` +
+              `(known cached=${knownCached}).`
+          );
         }
       }
 
@@ -495,12 +525,14 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
       };
       sendProgress([debridProgress]);
 
+      const debridPhaseStart = Date.now();
       let processed = 0;
       let cursor = 0;
-      const concurrency = debridManager.isDirectMode() ? 5 : 4;
+      const directMode = debridManager.isDirectMode();
+      const concurrency = directMode ? 6 : 4;
       // Cap the debrid phase so the whole JSON response stays under Stremio's
       // client timeout; any unresolved torrents remain as raw fallback.
-      const debridDeadline = Date.now() + 7000;
+      const debridDeadline = Date.now() + (directMode ? 9000 : 7000);
 
       const worker = async () => {
         while (cursor < toDebrid.length) {
@@ -535,15 +567,23 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
       await Promise.all(
         Array.from({ length: Math.min(concurrency, toDebrid.length) }, () => worker())
       );
+
+      if (directMode) {
+        console.log(
+          `[debrid] probe: attempted=${processed} resolved=${debridResolved} pool=${toDebrid.length} ` +
+            `elapsed=${Date.now() - debridPhaseStart}ms`
+        );
+      }
     }
 
     const debridWarnings: StatusStream[] = [];
     if (debridManager.isConfigured() && allResults.length > 0 && debridResolved === 0) {
+      const reason = debridManager.isInstantCacheDisabled()
+        ? 'Real-Debrid a désactivé l\'API de cache (error_code 37) et aucun torrent n\'a été confirmé en cache. '
+        : 'Aucun torrent n\'a pu être résolu via le débrideur (non caché, abonnement expiré ou erreur API). ';
       debridWarnings.push({
         name: '⚠️ Débridage: 0 flux résolu',
-        description:
-          'Aucun torrent n\'a pu être résolu via le débrideur (non caché, abonnement expiré ou erreur API). ' +
-          'Affichage des torrents bruts à la place.',
+        description: reason + 'Affichage des torrents bruts à la place.',
         type: 'error'
       });
       console.warn(

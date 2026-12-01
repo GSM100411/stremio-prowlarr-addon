@@ -8,11 +8,26 @@ import {
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 const VIDEO_EXT = /\.(mkv|mp4|avi|mov|m4v|ts|webm|wmv|mpg|mpeg)$/i;
+const HASH_RE = /^[a-f0-9]{40}$/;
+
+/** Normalizes an info hash to lowercase 40-hex, or null if invalid. */
+function normalizeHash(hash?: string | null): string | null {
+  if (!hash) return null;
+  const value = String(hash).trim().toLowerCase();
+  return HASH_RE.test(value) ? value : null;
+}
+
+function hashFromMagnet(magnet?: string): string | null {
+  if (!magnet) return null;
+  const match = magnet.match(/urn:btih:([a-f0-9]{40})/i);
+  return match ? match[1].toLowerCase() : null;
+}
 
 function buildMagnet(infoHash?: string, magnetUrl?: string): string | null {
   if (magnetUrl && magnetUrl.startsWith('magnet:')) return magnetUrl;
-  if (infoHash && /^[a-f0-9]{40}$/i.test(infoHash)) {
-    return `magnet:?xt=urn:btih:${infoHash}`;
+  const normalized = normalizeHash(infoHash);
+  if (normalized) {
+    return `magnet:?xt=urn:btih:${normalized}`;
   }
   return null;
 }
@@ -20,8 +35,24 @@ function buildMagnet(infoHash?: string, magnetUrl?: string): string | null {
 export class DirectDebridAdapter {
   private config: DirectDebridConfig;
 
+  /** Cross-request availability cache: hash -> cached flag + expiry. */
+  private static hashCache = new Map<string, { cached: boolean; expires: number }>();
+  /** Real-Debrid disabled /torrents/instantAvailability (error_code 37). */
+  private static instantDisabled = false;
+  private static loggedInstantDisabled = false;
+  private static CACHED_TTL_MS = 6 * 60 * 60 * 1000;
+  private static UNCACHED_TTL_MS = 60 * 60 * 1000;
+
+  static isInstantCacheDisabled(): boolean {
+    return DirectDebridAdapter.instantDisabled;
+  }
+
   constructor(config: DirectDebridConfig) {
     this.config = config;
+  }
+
+  private get rdBase(): string {
+    return process.env.RD_API_BASE || 'https://api.real-debrid.com/rest/1.0';
   }
 
   private client(baseURL: string, authHeader?: string): AxiosInstance {
@@ -44,7 +75,7 @@ export class DirectDebridAdapter {
   async testConnection(): Promise<{ success: boolean; message: string }> {
     try {
       if (this.service === 'realdebrid') {
-        const res = await this.client('https://api.real-debrid.com/rest/1.0', `Bearer ${this.config.apiKey}`).get('/user');
+        const res = await this.client(this.rdBase, `Bearer ${this.config.apiKey}`).get('/user');
         if (res.status === 200 && res.data?.username) {
           return { success: true, message: `Real-Debrid: ${res.data.username} (${res.data.type || 'premium'})` };
         }
@@ -81,7 +112,9 @@ export class DirectDebridAdapter {
   }
 
   async checkCacheBatch(hashes: string[]): Promise<Map<string, boolean>> {
-    const unique = Array.from(new Set(hashes.filter(h => /^[a-f0-9]{40}$/i.test(h))));
+    const unique = Array.from(
+      new Set(hashes.map(normalizeHash).filter((h): h is string => h !== null))
+    );
     const map = new Map<string, boolean>();
     if (unique.length === 0) return map;
 
@@ -112,14 +145,71 @@ export class DirectDebridAdapter {
   }
 
   private async checkCacheRealDebrid(hashes: string[], map: Map<string, boolean>): Promise<void> {
-    const client = this.client('https://api.real-debrid.com/rest/1.0', `Bearer ${this.config.apiKey}`);
-    for (const group of this.chunk(hashes, 40)) {
-      const res = await client.get(`/torrents/instantAvailability/${group.join('/')}`);
-      if (res.status !== 200 || typeof res.data !== 'object' || !res.data) continue;
+    const now = Date.now();
+    const unknown: string[] = [];
+    for (const hash of hashes) {
+      const known = DirectDebridAdapter.hashCache.get(hash);
+      if (known && known.expires > now) {
+        map.set(hash, known.cached);
+      } else {
+        unknown.push(hash);
+      }
+    }
+    if (unknown.length === 0) return;
+
+    // Real-Debrid permanently disabled /torrents/instantAvailability (403
+    // error_code 37). Once detected, skip the dead endpoint and let the caller
+    // fall back to active addMagnet probing.
+    if (DirectDebridAdapter.instantDisabled) return;
+
+    const client = this.client(this.rdBase, `Bearer ${this.config.apiKey}`);
+    for (const group of this.chunk(unknown, 40)) {
+      let res;
+      try {
+        res = await client.get(`/torrents/instantAvailability/${group.join('/')}`);
+      } catch (error) {
+        console.warn(
+          '[debrid] RD instantAvailability request failed:',
+          error instanceof Error ? error.message : error
+        );
+        continue;
+      }
+
+      if (res.status === 403 && (res.data?.error_code === 37 || res.data?.error === 'disabled_endpoint')) {
+        DirectDebridAdapter.instantDisabled = true;
+        if (!DirectDebridAdapter.loggedInstantDisabled) {
+          console.warn(
+            '[debrid] RD /torrents/instantAvailability is disabled (error_code 37); ' +
+              'falling back to active addMagnet probing.'
+          );
+          DirectDebridAdapter.loggedInstantDisabled = true;
+        }
+        return;
+      }
+      if (res.status === 401) {
+        console.warn('[debrid] RD cache check unauthorized (401): invalid or expired API key.');
+        return;
+      }
+      if (res.status === 429) {
+        console.warn('[debrid] RD cache check rate limited (429); backing off.');
+        return;
+      }
+      if (res.status !== 200 || typeof res.data !== 'object' || !res.data) {
+        console.warn(`[debrid] RD cache check unexpected status ${res.status}.`);
+        continue;
+      }
+
       for (const hash of group) {
-        const entry = res.data[hash];
+        const entry = (res.data as Record<string, any>)[hash];
         const rd = entry?.rd;
-        map.set(hash, Array.isArray(rd) && rd.length > 0);
+        const cached = Array.isArray(rd) && rd.length > 0;
+        map.set(hash, cached);
+        DirectDebridAdapter.hashCache.set(hash, {
+          cached,
+          expires:
+            Date.now() +
+            (cached ? DirectDebridAdapter.CACHED_TTL_MS : DirectDebridAdapter.UNCACHED_TTL_MS)
+        });
       }
     }
   }
@@ -194,13 +284,33 @@ export class DirectDebridAdapter {
   }
 
   private async resolveRealDebrid(magnet: string, result: ProwlarrSearchResult): Promise<DebridResult | null> {
-    const client = this.client('https://api.real-debrid.com/rest/1.0', `Bearer ${this.config.apiKey}`);
+    const hash = normalizeHash(result.infoHash) || hashFromMagnet(magnet);
+
+    // When the batch availability endpoint is dead, the cross-request cache is
+    // the only cheap signal. Skip hashes already proven uncached, and let known
+    // cached hashes resolve quickly.
+    if (hash && DirectDebridAdapter.instantDisabled) {
+      const known = DirectDebridAdapter.hashCache.get(hash);
+      if (known && known.expires > Date.now() && !known.cached) {
+        return null;
+      }
+    }
+
+    const client = this.client(this.rdBase, `Bearer ${this.config.apiKey}`);
     const form = { 'Content-Type': 'application/x-www-form-urlencoded' } as const;
 
     let torrentId: string | undefined;
     let resolved = false;
     try {
       const addRes = await client.post('/torrents/addMagnet', new URLSearchParams({ magnet }).toString(), { headers: form });
+      if (addRes.status === 429) {
+        console.warn('[debrid] RD rate limited (429) on addMagnet; skipping this candidate.');
+        return null;
+      }
+      if (addRes.status === 401) {
+        console.warn('[debrid] RD unauthorized (401) on addMagnet: invalid or expired API key.');
+        return null;
+      }
       torrentId = addRes.data?.id;
       if (!torrentId) return null;
 
@@ -212,7 +322,9 @@ export class DirectDebridAdapter {
 
       await client.post(`/torrents/selectFiles/${torrentId}`, new URLSearchParams({ files: fileSelector }).toString(), { headers: form });
 
-      const deadline = Date.now() + Math.min(this.config.timeout || 15000, 6000);
+      // Cached torrents become "downloaded" in ~1s. Keep the probe short so
+      // uncached candidates fail fast and free the slot for the next one.
+      const deadline = Date.now() + Math.min(this.config.timeout || 15000, 3000);
       let links: string[] = [];
       while (Date.now() < deadline) {
         const info = await client.get(`/torrents/info/${torrentId}`);
@@ -224,15 +336,29 @@ export class DirectDebridAdapter {
         if (['magnet_error', 'error', 'virus', 'dead', 'magnet_conversion'].includes(status)) {
           break;
         }
-        await sleep(900);
+        await sleep(700);
       }
 
-      if (links.length === 0) return null;
+      if (links.length === 0) {
+        if (hash) {
+          DirectDebridAdapter.hashCache.set(hash, {
+            cached: false,
+            expires: Date.now() + DirectDebridAdapter.UNCACHED_TTL_MS
+          });
+        }
+        return null;
+      }
 
       const unrestrict = await client.post('/unrestrict/link', new URLSearchParams({ link: links[0] }).toString(), { headers: form });
       const download = unrestrict.data?.download;
       if (!download) return null;
 
+      if (hash) {
+        DirectDebridAdapter.hashCache.set(hash, {
+          cached: true,
+          expires: Date.now() + DirectDebridAdapter.CACHED_TTL_MS
+        });
+      }
       resolved = true;
       return {
         streamUrl: download,
