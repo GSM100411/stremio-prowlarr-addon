@@ -330,6 +330,22 @@ export class StreamProcessor {
     return sources;
   }
 
+  /**
+   * Resolves a usable torrent info hash, falling back to the `btih` value of
+   * the magnet link when the indexer didn't return `infoHash` directly. This
+   * keeps results playable instead of dropping them.
+   */
+  private resolveInfoHash(result: ProwlarrSearchResult): string | undefined {
+    if (result.infoHash && /^[a-f0-9]{40}$/i.test(result.infoHash)) {
+      return result.infoHash.toLowerCase();
+    }
+    if (result.magnetUrl) {
+      const match = result.magnetUrl.match(/urn:btih:([a-f0-9]{40})/i);
+      if (match) return match[1].toLowerCase();
+    }
+    return undefined;
+  }
+
   private cleanTorrentTitle(raw: string): string {
     return raw
       .replace(/\.(mkv|mp4|avi|mov|m4v|ts|webm|wmv)$/i, '')
@@ -341,11 +357,12 @@ export class StreamProcessor {
   private createStremioStream(
     result: ProwlarrSearchResult & { debrid?: DebridResult; qualityInfo: QualityInfo; indexerName: string }
   ): StremioStream | null {
-    const { debrid, qualityInfo, indexerName, title, size, seeders, infoHash, indexerId } = result;
+    const { debrid, qualityInfo, indexerName, title, size, seeders, indexerId } = result;
     const display = this.displayConfig;
 
+    const resolvedHash = this.resolveInfoHash(result);
     const hasDebrid = !!debrid?.streamUrl;
-    const hasTorrent = !!infoHash;
+    const hasTorrent = !!resolvedHash;
 
     // Stremio needs a playable source: either a direct HTTP(S) URL (debrid) or
     // a proper infoHash-based torrent. A `magnet:` string in `url` is invalid
@@ -401,7 +418,7 @@ export class StreamProcessor {
       stream.behaviorHints!.notWebReady = false;
       if (debrid!.filename) stream.behaviorHints!.filename = debrid!.filename;
     } else {
-      stream.infoHash = infoHash!;
+      stream.infoHash = resolvedHash!;
       stream.fileIdx = debrid?.fileIdx ?? 0;
       const trackers = this.extractTrackers(result);
       if (trackers.length > 0) stream.sources = trackers;
