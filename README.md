@@ -85,6 +85,8 @@ docker run -d -p 7000:7000 -e BASE_URL=http://your-host:7000 stremio-prowlarr-ad
 |----------|--------|-------------|
 | `PORT` | `7000` | Port du serveur HTTP |
 | `BASE_URL` | `http://localhost:7000` | URL publique pour générer les liens d'installation Stremio |
+| `RESPONSE_BUDGET_MS` | `12000` | Budget total (ms) d'une réponse `/stream` (recherche + débridage). Les phases sont tronquées pour toujours répondre avant le timeout du client Stremio. |
+| `RD_API_BASE` | API Real-Debrid | URL de base Real-Debrid (surcharge utile pour les tests) |
 
 ## 📖 Configuration
 

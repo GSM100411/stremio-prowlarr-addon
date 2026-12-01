@@ -242,16 +242,23 @@ export class ProwlarrClient {
     const perIndexer: Array<{ id: number; name: string; count: number; error?: string }> = [];
     const total = indexerIds.length;
     let completed = 0;
-    const deadline = Date.now() + totalBudgetMs;
 
     // Reuse the cached indexer-name map so error labels and progress messages
-    // show real names ("1337x") instead of "Indexer 12".
+    // show real names ("1337x") instead of "Indexer 12". This must never eat
+    // the search budget: cap it and fall back to generic names.
     let nameMap = new Map<number, string>();
     try {
-      nameMap = await this.getIndexerNameMap();
+      nameMap = await Promise.race([
+        this.getIndexerNameMap(),
+        new Promise<Map<number, string>>(resolve => setTimeout(() => resolve(new Map()), 2000))
+      ]);
     } catch {
       // fall back to generic names
     }
+
+    // Start the search clock AFTER the name lookup so an indexer-list request
+    // can never consume the whole search budget and yield 0 results.
+    const deadline = Date.now() + totalBudgetMs;
 
     let cursor = 0;
     const worker = async () => {

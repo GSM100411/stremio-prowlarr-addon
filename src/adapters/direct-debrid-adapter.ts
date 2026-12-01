@@ -55,7 +55,7 @@ export class DirectDebridAdapter {
     return process.env.RD_API_BASE || 'https://api.real-debrid.com/rest/1.0';
   }
 
-  private client(baseURL: string, authHeader?: string): AxiosInstance {
+  private client(baseURL: string, authHeader?: string, timeoutMs?: number): AxiosInstance {
     const headers: Record<string, string> = {
       Accept: 'application/json'
     };
@@ -63,7 +63,7 @@ export class DirectDebridAdapter {
     return axios.create({
       baseURL,
       headers,
-      timeout: this.config.timeout || 20000,
+      timeout: timeoutMs ?? (this.config.timeout || 20000),
       validateStatus: status => status < 500
     });
   }
@@ -162,7 +162,11 @@ export class DirectDebridAdapter {
     // fall back to active addMagnet probing.
     if (DirectDebridAdapter.instantDisabled) return;
 
-    const client = this.client(this.rdBase, `Bearer ${this.config.apiKey}`);
+    const client = this.client(
+      this.rdBase,
+      `Bearer ${this.config.apiKey}`,
+      Math.min(this.config.timeout || 15000, 3000)
+    );
     for (const group of this.chunk(unknown, 40)) {
       let res;
       try {
@@ -296,7 +300,11 @@ export class DirectDebridAdapter {
       }
     }
 
-    const client = this.client(this.rdBase, `Bearer ${this.config.apiKey}`);
+    const client = this.client(
+      this.rdBase,
+      `Bearer ${this.config.apiKey}`,
+      Math.min(this.config.timeout || 15000, 8000)
+    );
     const form = { 'Content-Type': 'application/x-www-form-urlencoded' } as const;
 
     let torrentId: string | undefined;

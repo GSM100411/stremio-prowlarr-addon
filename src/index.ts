@@ -24,6 +24,20 @@ app.set('trust proxy', 1);
 const PORT = process.env.PORT || 7000;
 const BASE_URL = process.env.BASE_URL || `http://localhost:${PORT}`;
 
+// Hard ceiling for the whole /stream response. Search + debrid phases derive
+// their budgets from this so the addon always answers before Stremio clients
+// time out (many use 10-15s), even if an upstream (Prowlarr, RD, metadata)
+// hangs. Override with RESPONSE_BUDGET_MS if your client is more patient.
+const RESPONSE_BUDGET_MS = Math.max(8000, Number(process.env.RESPONSE_BUDGET_MS) || 12000);
+
+/** Resolves with `fallback` if `promise` rejects or takes longer than `ms`. */
+function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return Promise.race([
+    promise.catch(() => fallback),
+    new Promise<T>(resolve => setTimeout(() => resolve(fallback), ms))
+  ]);
+}
+
 // CORS for Stremio Web
 app.use(cors({
   origin: '*',
@@ -215,16 +229,24 @@ function parseStremioId(rawId: string): ParsedStremioId {
 }
 
 async function handleStreamRequest(req: Request, res: Response, config: AddonConfig): Promise<Response | void> {
+  // Last-resort playable fallback: if anything unexpected throws after the
+  // search completed, return raw torrents instead of an empty/non-playable
+  // error payload.
+  const rawFallback: any[] = [];
   try {
+    const requestStart = Date.now();
+    const requestDeadline = requestStart + RESPONSE_BUDGET_MS;
+
     // Build request-scoped services from the decoded config so concurrent
     // requests with different configs never share (or clobber) state.
     const prowlarrClient = new ProwlarrClient(config.prowlarr);
     const debridManager = new DebridManager(config.debrid);
     const streamProcessor = new StreamProcessor(config.sorting, config.filtering, config.display);
 
-    // Populate real indexer names (cached in memory) for display.
+    // Populate real indexer names (cached in memory) for display. Bound this
+    // lookup so a slow /api/v1/indexer can never delay the whole response.
     try {
-      const nameMap = await prowlarrClient.getIndexerNameMap();
+      const nameMap = await withTimeout(prowlarrClient.getIndexerNameMap(), 2500, new Map());
       if (nameMap.size > 0) {
         streamProcessor.setIndexerNames(
           Array.from(nameMap, ([id, name]) => ({ id, name }))
@@ -305,19 +327,28 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
       });
     }
 
-    const startTime = Date.now();
+    const startTime = requestStart;
     let allResults: any[] = [];
     let allErrors: IndexerError[] = [];
     let totalResults = 0;
     let debridResolved = 0;
+    let debridProbed = 0;
+    let debridSkipped = false;
 
     // SSE only when the client explicitly requests it
     const wantsSSE = (req.get('accept') || '').includes('text/event-stream');
     const useSSE = wantsSSE;
 
     const sendProgress = (streams: (StremioStream | StatusStream)[]) => {
-      if (!useSSE || res.writableEnded) return;
-      res.write(`data: ${JSON.stringify({ streams })}\n\n`, 'utf8');
+      if (!useSSE) return;
+      try {
+        if (res.writableEnded || res.destroyed) return;
+        res.write(`data: ${JSON.stringify({ streams })}\n\n`, 'utf8');
+      } catch (error) {
+        // Client disconnected mid-stream: never let progress writes abort the
+        // request or prevent raw torrents from being returned.
+        console.warn('[stream] SSE progress write failed:', error instanceof Error ? error.message : error);
+      }
     };
 
     if (useSSE) {
@@ -335,11 +366,14 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
       sendProgress([initialProgress]);
     }
 
+    // Derive the search budget from the overall response budget, reserving
+    // time for the debrid phase and response serialization.
+    const searchBudgetMs = Math.max(2500, Math.min(10000, requestDeadline - Date.now() - 3000));
     const { allResults: results, errors, stats } = await prowlarrClient.searchAllIndexersParallel(
       searchParams,
       config.selectedIndexerIds,
       8,
-      15000,
+      Math.min(15000, searchBudgetMs),
       (completed, total, indexerName) => {
         if (!useSSE) return;
         const progress: StatusStream = {
@@ -349,7 +383,7 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
         };
         sendProgress([progress]);
       },
-      10000
+      searchBudgetMs
     );
 
     allErrors = errors;
@@ -399,6 +433,7 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
     );
 
     allResults = filtered;
+    rawFallback.splice(0, rawFallback.length, ...allResults);
     totalResults = allResults.length;
 
     // No usable raw result: surface an explicit, actionable status instead of
@@ -458,126 +493,152 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
     }
 
     const debridResults = new Map<string, any>();
+    const directMode = debridManager.isDirectMode();
+    const debridConfigured = debridManager.isConfigured() && allResults.length > 0;
 
-    if (debridManager.isConfigured() && allResults.length > 0) {
-      const hashOf = (r: { infoHash?: string; magnetUrl?: string }): string | undefined => {
-        if (r.infoHash && /^[a-f0-9]{40}$/i.test(r.infoHash)) return r.infoHash.toLowerCase();
-        const match = r.magnetUrl?.match(/urn:btih:([a-f0-9]{40})/i);
-        return match ? match[1].toLowerCase() : undefined;
-      };
+    // Reserve time for serializing the response. If the metadata/search phases
+    // already consumed most of the budget, skip debrid and return raw torrents
+    // rather than letting the whole request time out. The absolute deadline is
+    // shared by the cache lookup AND the probing, so neither can overrun it.
+    const maxDebridMs = directMode ? 9000 : 7000;
+    const debridDeadlineAbs = Math.min(requestDeadline - 800, Date.now() + maxDebridMs);
+    const debridBudgetMs = debridDeadlineAbs - Date.now();
 
-      // Prefer popular torrents: they are far more likely to already be
-      // cached on the debrid service, so resolution is fast and succeeds.
-      const candidates = allResults
-        .filter(r => r.infoHash || r.magnetUrl || r.grabUrl)
-        .sort((a, b) => (b.seeders ?? 0) - (a.seeders ?? 0));
-      let toDebrid = candidates.slice(0, 50);
+    if (debridConfigured && debridBudgetMs >= 1500) {
+      try {
+        const hashOf = (r: { infoHash?: string; magnetUrl?: string }): string | undefined => {
+          if (r.infoHash && /^[a-f0-9]{40}$/i.test(r.infoHash)) return r.infoHash.toLowerCase();
+          const match = r.magnetUrl?.match(/urn:btih:([a-f0-9]{40})/i);
+          return match ? match[1].toLowerCase() : undefined;
+        };
 
-      if (debridManager.isDirectMode()) {
-        // Cache-first: only resolve torrents already cached on the debrid
-        // service (fast) instead of downloading the whole catalog.
-        const hashes = candidates
-          .map(hashOf)
-          .filter((h): h is string => !!h);
-        let cachedMap = new Map<string, boolean>();
-        try {
-          cachedMap = await debridManager.checkCacheBatch(hashes);
-        } catch (error) {
-          console.warn('[debrid] cache batch failed:', error);
+        // Prefer popular torrents: they are far more likely to already be
+        // cached on the debrid service, so resolution is fast and succeeds.
+        const candidates = allResults
+          .filter(r => r.infoHash || r.magnetUrl || r.grabUrl)
+          .sort((a, b) => (b.seeders ?? 0) - (a.seeders ?? 0));
+        let toDebrid = candidates.slice(0, 60);
+
+        if (directMode) {
+          // Cache-first: only resolve torrents already cached on the debrid
+          // service (fast) instead of downloading the whole catalog. Bound the
+          // batch lookup so a hung/rate-limited provider can never eat the
+          // debrid budget.
+          const hashes = candidates
+            .map(hashOf)
+            .filter((h): h is string => !!h);
+          let cachedMap = new Map<string, boolean>();
+          if (hashes.length > 0) {
+            cachedMap = await withTimeout(
+              debridManager.checkCacheBatch(hashes),
+              Math.min(2500, Math.max(500, debridDeadlineAbs - Date.now())),
+              new Map<string, boolean>()
+            );
+          }
+
+          if (cachedMap.size > 0) {
+            const cached = candidates.filter(r => {
+              const hash = hashOf(r);
+              return hash ? cachedMap.get(hash) === true : false;
+            });
+            toDebrid = (cached.length > 0 ? cached : candidates.slice(0, 60)).slice(0, 60);
+          } else {
+            // No batch availability signal (e.g. Real-Debrid disabled
+            // /torrents/instantAvailability): actively probe a wider pool so
+            // cached torrents can still be discovered.
+            toDebrid = candidates.slice(0, 60);
+          }
+
+          if (debridManager.isInstantCacheDisabled()) {
+            // Keep discovering new cached torrents across requests: rank known
+            // cached hashes first, unknown next, known-uncached last (the
+            // adapter skips the latter without any network call).
+            const rank = (r: { infoHash?: string; magnetUrl?: string }): number => {
+              const hash = hashOf(r);
+              const known = hash ? cachedMap.get(hash) : undefined;
+              return known === true ? 0 : known === false ? 2 : 1;
+            };
+            const ranked = candidates.slice().sort((a, b) => rank(a) - rank(b));
+            toDebrid = ranked.slice(0, 60);
+            const knownCached = ranked.filter(r => rank(r) === 0).length;
+            console.log(
+              `[debrid] RD cache listing disabled; probing pool=${toDebrid.length} ` +
+                `(known cached=${knownCached}).`
+            );
+          }
         }
 
-        if (cachedMap.size > 0) {
-          const cached = candidates.filter(r => {
-            const hash = hashOf(r);
-            return hash ? cachedMap.get(hash) === true : false;
-          });
-          toDebrid = (cached.length > 0 ? cached : candidates.slice(0, 60)).slice(0, 60);
-        } else {
-          // No batch availability signal (e.g. Real-Debrid disabled
-          // /torrents/instantAvailability): actively probe a wider pool so
-          // cached torrents can still be discovered.
-          toDebrid = candidates.slice(0, 60);
-        }
+        const debridProgress: StatusStream = {
+          name: '🔄 Débridage en cours',
+          description: `Résolution de ${toDebrid.length} flux...`,
+          type: 'progress'
+        };
+        sendProgress([debridProgress]);
 
-        if (debridManager.isInstantCacheDisabled()) {
-          // Keep discovering new cached torrents across requests: rank known
-          // cached hashes first, unknown next, known-uncached last (the adapter
-          // skips the latter without any network call).
-          const rank = (r: { infoHash?: string; magnetUrl?: string }): number => {
-            const hash = hashOf(r);
-            const known = hash ? cachedMap.get(hash) : undefined;
-            return known === true ? 0 : known === false ? 2 : 1;
-          };
-          const ranked = candidates.slice().sort((a, b) => rank(a) - rank(b));
-          toDebrid = ranked.slice(0, 60);
-          const knownCached = ranked.filter(r => rank(r) === 0).length;
+        const debridPhaseStart = Date.now();
+        let processed = 0;
+        let cursor = 0;
+        const concurrency = directMode ? 6 : 4;
+        const debridDeadline = debridDeadlineAbs;
+
+        const worker = async () => {
+          while (cursor < toDebrid.length) {
+            const remaining = debridDeadline - Date.now();
+            if (remaining <= 300) break;
+            const result = toDebrid[cursor++];
+            try {
+              const debridResult = await Promise.race([
+                debridManager.resolve(result),
+                new Promise<null>(resolve => setTimeout(() => resolve(null), remaining))
+              ]);
+              if (debridResult) {
+                debridResults.set(`${result.indexerId}:${result.guid || result.title}`, debridResult);
+                debridResolved++;
+              }
+            } catch (error) {
+              console.warn(`[debrid] resolve failed for "${result.title}":`, error);
+            }
+
+            processed++;
+            if (useSSE && (processed % 5 === 0 || processed === toDebrid.length)) {
+              const progress: StatusStream = {
+                name: '🔄 Débridage en cours',
+                description: `Résolu: ${debridResolved}/${processed}`,
+                type: 'progress'
+              };
+              sendProgress([progress]);
+            }
+          }
+        };
+
+        await Promise.all(
+          Array.from({ length: Math.min(concurrency, toDebrid.length) }, () => worker())
+        );
+
+        debridProbed = processed;
+        // If the cache lookup consumed the whole budget we never actually
+        // probed: don't misreport it as "0 flux résolu".
+        if (processed === 0) debridSkipped = true;
+        if (directMode) {
           console.log(
-            `[debrid] RD cache listing disabled; probing pool=${toDebrid.length} ` +
-              `(known cached=${knownCached}).`
+            `[debrid] probe: attempted=${processed} resolved=${debridResolved} pool=${toDebrid.length} ` +
+              `elapsed=${Date.now() - debridPhaseStart}ms`
           );
         }
+      } catch (error) {
+        // A debrid failure must never empty the response: keep raw torrents.
+        console.error('[debrid] phase failed; returning raw torrents instead:', error);
       }
-
-      const debridProgress: StatusStream = {
-        name: '🔄 Débridage en cours',
-        description: `Résolution de ${toDebrid.length} flux...`,
-        type: 'progress'
-      };
-      sendProgress([debridProgress]);
-
-      const debridPhaseStart = Date.now();
-      let processed = 0;
-      let cursor = 0;
-      const directMode = debridManager.isDirectMode();
-      const concurrency = directMode ? 6 : 4;
-      // Cap the debrid phase so the whole JSON response stays under Stremio's
-      // client timeout; any unresolved torrents remain as raw fallback.
-      const debridDeadline = Date.now() + (directMode ? 9000 : 7000);
-
-      const worker = async () => {
-        while (cursor < toDebrid.length) {
-          const remaining = debridDeadline - Date.now();
-          if (remaining <= 300) break;
-          const result = toDebrid[cursor++];
-          try {
-            const debridResult = await Promise.race([
-              debridManager.resolve(result),
-              new Promise<null>(resolve => setTimeout(() => resolve(null), remaining))
-            ]);
-            if (debridResult) {
-              debridResults.set(`${result.indexerId}:${result.guid || result.title}`, debridResult);
-              debridResolved++;
-            }
-          } catch (error) {
-            console.warn(`Debrid failed for ${result.title}:`, error);
-          }
-
-          processed++;
-          if (useSSE && (processed % 5 === 0 || processed === toDebrid.length)) {
-            const progress: StatusStream = {
-              name: '🔄 Débridage en cours',
-              description: `Résolu: ${debridResolved}/${processed}`,
-              type: 'progress'
-            };
-            sendProgress([progress]);
-          }
-        }
-      };
-
-      await Promise.all(
-        Array.from({ length: Math.min(concurrency, toDebrid.length) }, () => worker())
+    } else if (debridConfigured) {
+      debridSkipped = true;
+      console.warn(
+        `[debrid] skipped: only ${Math.max(0, debridBudgetMs)}ms of response budget left; ` +
+          'returning torrents.'
       );
-
-      if (directMode) {
-        console.log(
-          `[debrid] probe: attempted=${processed} resolved=${debridResolved} pool=${toDebrid.length} ` +
-            `elapsed=${Date.now() - debridPhaseStart}ms`
-        );
-      }
     }
 
     const debridWarnings: StatusStream[] = [];
-    if (debridManager.isConfigured() && allResults.length > 0 && debridResolved === 0) {
+    if (debridConfigured && !debridSkipped && debridResolved === 0) {
       const reason = debridManager.isInstantCacheDisabled()
         ? 'Real-Debrid a désactivé l\'API de cache (error_code 37) et aucun torrent n\'a été confirmé en cache. '
         : 'Aucun torrent n\'a pu être résolu via le débrideur (non caché, abonnement expiré ou erreur API). ';
@@ -608,6 +669,14 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
     const streamResult = streamProcessor.processResults(allResults, debridResults, allErrors, finalStats);
     const allStreams = [...streamResult.streams, ...debridWarnings, ...streamResult.statusStreams];
 
+    const torrentsReturned = allStreams.filter(s => !!(s as StremioStream).infoHash).length;
+    const debridReturned = allStreams.filter(s => !!(s as StremioStream).url).length;
+    console.log(
+      `[stream] summary: probed=${debridProbed} cached=${debridResolved} ` +
+        `torrentsReturned=${torrentsReturned} debridReturned=${debridReturned} ` +
+        `error=${allErrors.length} total=${allStreams.length} elapsed=${Date.now() - requestStart}ms`
+    );
+
     if (useSSE) {
       return res.end(`data: ${JSON.stringify({ streams: allStreams })}\n\n`, 'utf8');
     }
@@ -616,6 +685,29 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
     return res.json({ streams: allStreams });
   } catch (error) {
     console.error('Stream error:', error);
+
+    // If the search already produced torrents, never surface an empty result:
+    // return them as playable torrent streams.
+    const fallbackStreams = rawFallback
+      .map(r => {
+        const hash =
+          r.infoHash && /^[a-f0-9]{40}$/i.test(r.infoHash)
+            ? r.infoHash.toLowerCase()
+            : r.magnetUrl?.match(/urn:btih:([a-f0-9]{40})/i)?.[1]?.toLowerCase();
+        if (!hash) return null;
+        return {
+          name: '🧲 TORRENT',
+          title: String(r.title || ''),
+          infoHash: hash
+        };
+      })
+      .filter((s): s is { name: string; title: string; infoHash: string } => s !== null);
+
+    if (fallbackStreams.length > 0 && !res.headersSent) {
+      console.error(`[stream] returning ${fallbackStreams.length} raw torrent(s) after error`);
+      return res.json({ streams: fallbackStreams });
+    }
+
     const errorPayload = {
       streams: [{
         name: '❌ Erreur serveur',
