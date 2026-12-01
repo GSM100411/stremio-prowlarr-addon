@@ -216,7 +216,8 @@ export class ProwlarrClient {
     indexerIds: number[],
     concurrency: number = 4,
     timeoutPerIndexer: number = 15000,
-    onProgress?: (completed: number, total: number, indexerName: string) => void
+    onProgress?: (completed: number, total: number, indexerName: string) => void,
+    totalBudgetMs: number = 9000
   ): Promise<{
     allResults: ProwlarrSearchResult[];
     errors: IndexerError[];
@@ -228,6 +229,7 @@ export class ProwlarrClient {
     const perIndexer: Array<{ id: number; name: string; count: number; error?: string }> = [];
     const total = indexerIds.length;
     let completed = 0;
+    const deadline = Date.now() + totalBudgetMs;
 
     // Reuse the cached indexer-name map so error labels and progress messages
     // show real names ("1337x") instead of "Indexer 12".
@@ -241,10 +243,19 @@ export class ProwlarrClient {
     let cursor = 0;
     const worker = async () => {
       while (cursor < indexerIds.length) {
+        const remaining = deadline - Date.now();
+        // Stop starting new searches once the global budget is exhausted so
+        // the HTTP response stays under Stremio's client timeout.
+        if (remaining <= 500) break;
+
         const indexerId = indexerIds[cursor++];
         const indexerName = nameMap.get(indexerId) || `Indexer ${indexerId}`;
 
-        const { results, error } = await this.searchByIndexer(params, indexerId, timeoutPerIndexer);
+        const { results, error } = await this.searchByIndexer(
+          params,
+          indexerId,
+          Math.min(timeoutPerIndexer, remaining)
+        );
 
         if (error) {
           error.indexerName = indexerName;
@@ -267,6 +278,13 @@ export class ProwlarrClient {
     await Promise.all(
       Array.from({ length: Math.min(Math.max(concurrency, 1), total || 1) }, () => worker())
     );
+
+    const skipped = total - cursor;
+    if (skipped > 0) {
+      console.warn(
+        `[prowlarr] time budget (${totalBudgetMs}ms) reached: ${cursor}/${total} indexers queried, ${skipped} skipped`
+      );
+    }
 
     return {
       allResults,

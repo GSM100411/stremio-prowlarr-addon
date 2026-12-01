@@ -212,7 +212,7 @@ export class DirectDebridAdapter {
 
       await client.post(`/torrents/selectFiles/${torrentId}`, new URLSearchParams({ files: fileSelector }).toString(), { headers: form });
 
-      const deadline = Date.now() + (this.config.timeout || 15000);
+      const deadline = Date.now() + Math.min(this.config.timeout || 15000, 6000);
       let links: string[] = [];
       while (Date.now() < deadline) {
         const info = await client.get(`/torrents/info/${torrentId}`);

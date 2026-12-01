@@ -340,7 +340,8 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
           type: 'progress'
         };
         sendProgress([progress]);
-      }
+      },
+      9000
     );
 
     allErrors = errors;
@@ -489,12 +490,20 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
       let processed = 0;
       let cursor = 0;
       const concurrency = debridManager.isDirectMode() ? 3 : 4;
+      // Cap the debrid phase so the whole JSON response stays under Stremio's
+      // client timeout; any unresolved torrents remain as raw fallback.
+      const debridDeadline = Date.now() + 5000;
 
       const worker = async () => {
         while (cursor < toDebrid.length) {
+          const remaining = debridDeadline - Date.now();
+          if (remaining <= 300) break;
           const result = toDebrid[cursor++];
           try {
-            const debridResult = await debridManager.resolve(result);
+            const debridResult = await Promise.race([
+              debridManager.resolve(result),
+              new Promise<null>(resolve => setTimeout(() => resolve(null), remaining))
+            ]);
             if (debridResult) {
               debridResults.set(`${result.indexerId}:${result.guid || result.title}`, debridResult);
               debridResolved++;
