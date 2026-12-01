@@ -94,22 +94,47 @@ export class ProwlarrClient {
     }
   }
 
+  /**
+   * Builds Prowlarr search query params.
+   *
+   * We send a plain text `query` whenever we know the title: it is supported
+   * by virtually every torrent indexer and returns far more results than
+   * id-based search. An id is only used when there is no title to search for.
+   * We intentionally omit `type` so Prowlarr uses a generic search instead of
+   * rejecting indexers that don't implement a specific search type (HTTP 400).
+   */
+  private buildSearchParams(params: ProwlarrSearchParams, indexerId?: number): URLSearchParams {
+    const sp = new URLSearchParams();
+
+    if (params.query) {
+      sp.append('query', params.query);
+    } else if (params.imdbId) {
+      sp.append('imdbId', params.imdbId);
+    } else if (params.tvdbId) {
+      sp.append('tvdbId', params.tvdbId.toString());
+    } else if (params.tmdbId) {
+      sp.append('tmdbId', params.tmdbId.toString());
+    } else if (params.kitsuId) {
+      sp.append('kitsuId', params.kitsuId.replace(/^kitsu:/i, ''));
+    }
+
+    // Season/episode only help id-based searches; with a text query we embed
+    // SxxExx in the query itself (see index.ts).
+    if (!params.query) {
+      if (params.season) sp.append('season', params.season.toString());
+      if (params.episode) sp.append('episode', params.episode.toString());
+    }
+
+    if (params.categories?.length) sp.append('categories', params.categories.join(','));
+    if (indexerId !== undefined) sp.append('indexerIds', indexerId.toString());
+    if (params.limit) sp.append('limit', params.limit.toString());
+    if (params.offset) sp.append('offset', params.offset.toString());
+    return sp;
+  }
+
   async search(params: ProwlarrSearchParams, indexerIds?: number[]): Promise<ProwlarrSearchResult[]> {
-    const searchParams = new URLSearchParams();
-    
-    if (params.query) searchParams.append('query', params.query);
-    if (params.type) searchParams.append('type', params.type);
-    if (params.imdbId) searchParams.append('imdbId', params.imdbId);
-    if (params.tmdbId) searchParams.append('tmdbId', params.tmdbId.toString());
-    if (params.tvdbId) searchParams.append('tvdbId', params.tvdbId.toString());
-    if (params.tvMazeId) searchParams.append('tvMazeId', params.tvMazeId.toString());
-    if (params.kitsuId) searchParams.append('kitsuId', params.kitsuId);
-    if (params.season) searchParams.append('season', params.season.toString());
-    if (params.episode) searchParams.append('episode', params.episode.toString());
-    if (params.categories?.length) searchParams.append('categories', params.categories.join(','));
+    const searchParams = this.buildSearchParams(params);
     if (indexerIds?.length) searchParams.append('indexerIds', indexerIds.join(','));
-    if (params.limit) searchParams.append('limit', params.limit.toString());
-    if (params.offset) searchParams.append('offset', params.offset.toString());
 
     try {
       const response = await this.client.get(`/api/v1/search?${searchParams.toString()}`);
@@ -130,19 +155,7 @@ export class ProwlarrClient {
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
-      const searchParams = new URLSearchParams();
-      if (params.query) searchParams.append('query', params.query);
-      if (params.type) searchParams.append('type', params.type);
-      if (params.imdbId) searchParams.append('imdbId', params.imdbId);
-      if (params.tmdbId) searchParams.append('tmdbId', params.tmdbId.toString());
-      if (params.tvdbId) searchParams.append('tvdbId', params.tvdbId.toString());
-      if (params.tvMazeId) searchParams.append('tvMazeId', params.tvMazeId.toString());
-      if (params.kitsuId) searchParams.append('kitsuId', params.kitsuId);
-      if (params.season) searchParams.append('season', params.season.toString());
-      if (params.episode) searchParams.append('episode', params.episode.toString());
-      if (params.categories?.length) searchParams.append('categories', params.categories.join(','));
-      searchParams.append('indexerIds', indexerId.toString());
-      if (params.limit) searchParams.append('limit', params.limit.toString());
+      const searchParams = this.buildSearchParams(params, indexerId);
 
       const response = await this.client.get(`/api/v1/search?${searchParams.toString()}`, {
         signal: controller.signal,

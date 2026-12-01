@@ -96,19 +96,33 @@ export async function resolveMetadata(
     attempts.push(() => fromImdbApi(id, type));
   }
 
-  for (const attempt of attempts) {
-    try {
-      const resolved = await attempt();
-      if (resolved) {
-        result = resolved;
-        break;
+  // Query all sources in parallel and keep the first successful one. This is
+  // faster (no 4.5s + 4.5s worst case) and more resilient on Render where one
+  // provider may be slow or unreachable.
+  if (attempts.length > 0) {
+    result = await new Promise<ResolvedMeta | null>(resolve => {
+      let pending = attempts.length;
+      let settled = false;
+      const finish = (value: ResolvedMeta | null) => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      };
+      for (const attempt of attempts) {
+        attempt()
+          .then(resolved => {
+            if (resolved) finish(resolved);
+            else if (--pending === 0) finish(null);
+          })
+          .catch(error => {
+            console.warn(
+              `[metadata] source failed for ${type}:${id}:`,
+              error instanceof Error ? error.message : error
+            );
+            if (--pending === 0) finish(null);
+          });
       }
-    } catch (error) {
-      console.warn(
-        `[metadata] source failed for ${type}:${id}:`,
-        error instanceof Error ? error.message : error
-      );
-    }
+    });
   }
 
   if (!result) {

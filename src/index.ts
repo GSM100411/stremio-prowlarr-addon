@@ -262,9 +262,17 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
       console.warn(`[stream] Metadata unresolved for ${mediaType}:${baseId}`);
     }
 
+    // For series, embed SxxExx in the text query so generic indexer search is
+    // precise; for movies the title alone works best.
+    let searchQuery = meta?.title;
+    if (searchQuery && mediaType === 'series' && seasonNum != null) {
+      const ep = episodeNum != null ? `E${String(episodeNum).padStart(2, '0')}` : '';
+      searchQuery = `${searchQuery} S${String(seasonNum).padStart(2, '0')}${ep}`;
+    }
+
     const searchParams: ProwlarrSearchParams = {
       type: mediaType,
-      query: meta?.title,
+      query: searchQuery,
       imdbId,
       kitsuId,
       season: seasonNum,
@@ -330,7 +338,7 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
     const { allResults: results, errors, stats } = await prowlarrClient.searchAllIndexersParallel(
       searchParams,
       config.selectedIndexerIds,
-      6,
+      8,
       15000,
       (completed, total, indexerName) => {
         if (!useSSE) return;
@@ -341,7 +349,7 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
         };
         sendProgress([progress]);
       },
-      9000
+      10000
     );
 
     allErrors = errors;
@@ -474,9 +482,9 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
 
         if (cachedMap.size > 0) {
           const cached = candidates.filter(r => r.infoHash && cachedMap.get(r.infoHash) === true);
-          toDebrid = (cached.length > 0 ? cached : candidates.slice(0, 8)).slice(0, 40);
+          toDebrid = (cached.length > 0 ? cached : candidates.slice(0, 20)).slice(0, 40);
         } else {
-          toDebrid = candidates.slice(0, 8);
+          toDebrid = candidates.slice(0, 20);
         }
       }
 
@@ -489,10 +497,10 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
 
       let processed = 0;
       let cursor = 0;
-      const concurrency = debridManager.isDirectMode() ? 3 : 4;
+      const concurrency = debridManager.isDirectMode() ? 5 : 4;
       // Cap the debrid phase so the whole JSON response stays under Stremio's
       // client timeout; any unresolved torrents remain as raw fallback.
-      const debridDeadline = Date.now() + 5000;
+      const debridDeadline = Date.now() + 7000;
 
       const worker = async () => {
         while (cursor < toDebrid.length) {
