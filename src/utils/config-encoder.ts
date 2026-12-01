@@ -69,12 +69,23 @@ export function getDefaultConfig(): AddonConfig {
       type: 'none'
     },
     sorting: {
-      field: 'seeders',
-      order: 'desc'
+      field: 'score',
+      order: 'desc',
+      cacheFirst: true
     },
     filtering: {
       hideNoSeeders: false,
       hideUnresolved: false
+    },
+    display: {
+      showResolution: true,
+      showSource: true,
+      showCodec: true,
+      showSize: true,
+      showSeeders: true,
+      showIndexer: true,
+      showCleanTitle: true,
+      compact: false
     }
   };
 }

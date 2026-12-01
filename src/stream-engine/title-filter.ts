@@ -78,6 +78,31 @@ function extractYears(input: string): number[] {
   return years;
 }
 
+const JUNK_PATTERNS: RegExp[] = [
+  /\bsample\b/,
+  /\bspecial\s+features?\b/,
+  /\bfeaturettes?\b/,
+  /\bbehind\s+the\s+scenes\b/,
+  /\bdeleted\s+scenes?\b/,
+  /\bbloopers?\b/,
+  /\binterviews?\b/,
+  /\bteaser\b/,
+  /\btrailer\b/,
+  /\bextras?\b/,
+  /\bmaking\s+of\b/,
+  /\bsoundtrack\b/,
+  /\bcommentary\b/
+];
+
+/**
+ * Detects releases that are not the actual movie/episode (samples, extras,
+ * trailers, special features, etc.) which pollute search results.
+ */
+export function isJunkTitle(resultTitle: string): boolean {
+  const normalized = ` ${normalizeTitle(resultTitle)} `;
+  return JUNK_PATTERNS.some(pattern => pattern.test(normalized));
+}
+
 function extractSeasonEpisode(input: string): { season: number; episode?: number } | null {
   const normalized = normalizeTitle(input);
 
@@ -124,7 +149,9 @@ export function analyzeTitleMatch(resultTitle: string, wanted: WantedTitle): Mat
   let yearOk = true;
   let yearBonus = 0;
   let yearClearlyWrong = false;
-  if (wanted.year && relevantYears.length > 0) {
+  // The year of a series is its start year, while individual episodes carry
+  // their own air year, so year filtering only applies to movies.
+  if (wanted.type !== 'series' && wanted.year && relevantYears.length > 0) {
     if (years.includes(wanted.year)) {
       yearBonus = 0.15;
     } else if (relevantYears.some(y => Math.abs(y - wanted.year!) <= 1)) {

@@ -235,10 +235,12 @@
         <div class="form-group">
           <label for="sort-field">Critère de tri</label>
           <select id="sort-field">
+            <option value="cached">⚡ Cache débridé d'abord</option>
             <option value="seeders">🌱 Seeders (décroissant)</option>
             <option value="quality">🎬 Qualité / Résolution</option>
             <option value="size">📦 Taille</option>
             <option value="indexer">📋 Nom de l'indexeur</option>
+            <option value="title">🔤 Titre (A-Z)</option>
             <option value="score">⭐ Score global</option>
           </select>
         </div>
@@ -248,6 +250,59 @@
             <option value="desc">🔽 Décroissant</option>
             <option value="asc">🔼 Croissant</option>
           </select>
+        </div>
+      </div>
+      <div class="form-group">
+        <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+          <input type="checkbox" id="sort-cache-first"> ⚡ Toujours afficher les flux en cache débridé en premier
+        </label>
+      </div>
+
+      <h3 style="margin-top: 24px; font-size: 1rem;">🎨 Affichage des torrents</h3>
+      <div class="input-row">
+        <div class="form-group">
+          <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+            <input type="checkbox" id="disp-resolution" checked> Résolution
+          </label>
+        </div>
+        <div class="form-group">
+          <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+            <input type="checkbox" id="disp-source" checked> Source (BluRay/WEB…)
+          </label>
+        </div>
+        <div class="form-group">
+          <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+            <input type="checkbox" id="disp-codec" checked> Codec
+          </label>
+        </div>
+      </div>
+      <div class="input-row">
+        <div class="form-group">
+          <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+            <input type="checkbox" id="disp-size" checked> Taille
+          </label>
+        </div>
+        <div class="form-group">
+          <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+            <input type="checkbox" id="disp-seeders" checked> Seeders
+          </label>
+        </div>
+        <div class="form-group">
+          <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+            <input type="checkbox" id="disp-indexer" checked> Nom de l'indexeur
+          </label>
+        </div>
+      </div>
+      <div class="input-row">
+        <div class="form-group">
+          <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+            <input type="checkbox" id="disp-clean-title" checked> Afficher le titre nettoyé
+          </label>
+        </div>
+        <div class="form-group">
+          <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+            <input type="checkbox" id="disp-compact"> Nom compact (une ligne)
+          </label>
         </div>
       </div>
       <div class="input-row">
@@ -301,8 +356,9 @@
       prowlarr: { url: '', apiKey: '' },
       selectedIndexerIds: [],
       debrid: { type: 'none', streamthru: {}, decypharr: {} },
-      sorting: { field: 'seeders', order: 'desc' },
-      filtering: { hideNoSeeders: false, hideUnresolved: false, minSeeders: 0, maxSizeGB: 0 }
+      sorting: { field: 'score', order: 'desc', cacheFirst: true },
+      filtering: { hideNoSeeders: false, hideUnresolved: false, minSeeders: 0, maxSizeGB: 0 },
+      display: { showResolution: true, showSource: true, showCodec: true, showSize: true, showSeeders: true, showIndexer: true, showCleanTitle: true, compact: false }
     };
 
     // DOM Elements
@@ -339,10 +395,20 @@
 
     const sortField = document.getElementById('sort-field');
     const sortOrder = document.getElementById('sort-order');
+    const sortCacheFirst = document.getElementById('sort-cache-first');
     const filterNoSeeders = document.getElementById('filter-no-seeders');
     const filterUnresolved = document.getElementById('filter-unresolved');
     const filterMinSeeders = document.getElementById('filter-min-seeders');
     const filterMaxSize = document.getElementById('filter-max-size');
+
+    const dispResolution = document.getElementById('disp-resolution');
+    const dispSource = document.getElementById('disp-source');
+    const dispCodec = document.getElementById('disp-codec');
+    const dispSize = document.getElementById('disp-size');
+    const dispSeeders = document.getElementById('disp-seeders');
+    const dispIndexer = document.getElementById('disp-indexer');
+    const dispCleanTitle = document.getElementById('disp-clean-title');
+    const dispCompact = document.getElementById('disp-compact');
 
     const manifestUrl = document.getElementById('manifest-url');
     const btnCopyUrl = document.getElementById('btn-copy-url');
@@ -407,12 +473,23 @@
           if (config.sorting) {
             sortField.value = config.sorting.field;
             sortOrder.value = config.sorting.order;
+            sortCacheFirst.checked = config.sorting.cacheFirst !== false;
           }
           if (config.filtering) {
             filterNoSeeders.checked = config.filtering.hideNoSeeders;
             filterUnresolved.checked = config.filtering.hideUnresolved;
             filterMinSeeders.value = config.filtering.minSeeders || 0;
             filterMaxSize.value = config.filtering.maxSizeGB || 0;
+          }
+          if (config.display) {
+            dispResolution.checked = config.display.showResolution !== false;
+            dispSource.checked = config.display.showSource !== false;
+            dispCodec.checked = config.display.showCodec !== false;
+            dispSize.checked = config.display.showSize !== false;
+            dispSeeders.checked = config.display.showSeeders !== false;
+            dispIndexer.checked = config.display.showIndexer !== false;
+            dispCleanTitle.checked = config.display.showCleanTitle !== false;
+            dispCompact.checked = config.display.compact === true;
           }
           if (config.prowlarr?.url && config.prowlarr?.apiKey) {
             testProwlarrConnection(true);
@@ -439,8 +516,18 @@
           decypharr: { url: dcUrl.value, token: dcToken.value, preferCached: dcPreferCached.checked },
           direct: { service: directService.value, apiKey: directApiKey.value }
         },
-        sorting: { field: sortField.value, order: sortOrder.value },
-        filtering: { hideNoSeeders: filterNoSeeders.checked, hideUnresolved: filterUnresolved.checked, minSeeders: parseInt(filterMinSeeders.value) || 0, maxSizeGB: parseFloat(filterMaxSize.value) || 0 }
+        sorting: { field: sortField.value, order: sortOrder.value, cacheFirst: sortCacheFirst.checked },
+        filtering: { hideNoSeeders: filterNoSeeders.checked, hideUnresolved: filterUnresolved.checked, minSeeders: parseInt(filterMinSeeders.value) || 0, maxSizeGB: parseFloat(filterMaxSize.value) || 0 },
+        display: {
+          showResolution: dispResolution.checked,
+          showSource: dispSource.checked,
+          showCodec: dispCodec.checked,
+          showSize: dispSize.checked,
+          showSeeders: dispSeeders.checked,
+          showIndexer: dispIndexer.checked,
+          showCleanTitle: dispCleanTitle.checked,
+          compact: dispCompact.checked
+        }
       };
     }
 
@@ -660,7 +747,7 @@
     });
 
     // Event listeners for config changes
-    [prowlarrUrl, prowlarrApiKey, stUrl, stApiKey, stDebridService, stDebridApiKey, dcUrl, dcToken, dcPreferCached, directService, directApiKey, sortField, sortOrder, filterNoSeeders, filterUnresolved, filterMinSeeders, filterMaxSize].forEach(el => {
+    [prowlarrUrl, prowlarrApiKey, stUrl, stApiKey, stDebridService, stDebridApiKey, dcUrl, dcToken, dcPreferCached, directService, directApiKey, sortField, sortOrder, sortCacheFirst, filterNoSeeders, filterUnresolved, filterMinSeeders, filterMaxSize, dispResolution, dispSource, dispCodec, dispSize, dispSeeders, dispIndexer, dispCleanTitle, dispCompact].forEach(el => {
       el.addEventListener('change', () => {
         saveConfigToHash();
         updateManifestUrl();

@@ -10,6 +10,8 @@ import {
 export class ProwlarrClient {
   private client: AxiosInstance;
   private config: ProwlarrConfig;
+  private static nameCache = new Map<string, { map: Map<number, string>; expires: number }>();
+  private static NAME_CACHE_TTL_MS = 10 * 60 * 1000;
 
   constructor(config: ProwlarrConfig) {
     this.config = config;
@@ -53,6 +55,42 @@ export class ProwlarrClient {
       throw new Error(`Unexpected response: ${response.status}`);
     } catch (error) {
       throw this.enhanceError(error, 'getIndexers');
+    }
+  }
+
+  /**
+   * Returns an indexerId -> name map, cached in memory for 10 minutes. On a
+   * fetch failure the last known map (if any) is returned so stream results
+   * still display real indexer names.
+   */
+  async getIndexerNameMap(): Promise<Map<number, string>> {
+    const cacheKey = `${this.config.url}|${this.config.apiKey}`;
+    const cached = ProwlarrClient.nameCache.get(cacheKey);
+    if (cached && cached.expires > Date.now()) {
+      return cached.map;
+    }
+
+    try {
+      const indexers = await this.getIndexers();
+      const map = new Map<number, string>();
+      for (const idx of indexers) {
+        if (idx && typeof idx.id === 'number' && idx.name) {
+          map.set(idx.id, idx.name);
+        }
+      }
+      if (map.size > 0) {
+        ProwlarrClient.nameCache.set(cacheKey, {
+          map,
+          expires: Date.now() + ProwlarrClient.NAME_CACHE_TTL_MS
+        });
+      }
+      return map;
+    } catch (error) {
+      console.warn(
+        '[prowlarr] Unable to fetch indexer names, using cached values if available:',
+        error instanceof Error ? error.message : error
+      );
+      return cached?.map ?? new Map();
     }
   }
 

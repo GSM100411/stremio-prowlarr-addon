@@ -5,7 +5,7 @@ import { ProwlarrClient } from './clients/prowlarr-client';
 import { resolveMetadata } from './clients/metadata-client';
 import { DebridManager } from './adapters/debrid-manager';
 import { StreamProcessor } from './stream-engine/stream-processor';
-import { selectMatchingResults } from './stream-engine/title-filter';
+import { selectMatchingResults, isJunkTitle } from './stream-engine/title-filter';
 import {
   AddonConfig,
   ManifestConfig,
@@ -185,13 +185,52 @@ app.post('/api/test-debrid', async (req: Request, res: Response) => {
   }
 });
 
+interface ParsedStremioId {
+  baseId: string;
+  season?: number;
+  episode?: number;
+}
+
+/**
+ * Stremio series requests may embed the season/episode in the id itself,
+ * e.g. "tt1234567:1:2" or "kitsu:46474:1:2". Extract them so metadata lookups
+ * and Prowlarr queries use the clean base id.
+ */
+function parseStremioId(rawId: string): ParsedStremioId {
+  const parts = rawId.split(':');
+  if (parts.length >= 3) {
+    const episode = parseInt(parts[parts.length - 1], 10);
+    const season = parseInt(parts[parts.length - 2], 10);
+    if (!Number.isNaN(season) && !Number.isNaN(episode)) {
+      return {
+        baseId: parts.slice(0, parts.length - 2).join(':'),
+        season,
+        episode
+      };
+    }
+  }
+  return { baseId: rawId };
+}
+
 async function handleStreamRequest(req: Request, res: Response, config: AddonConfig): Promise<Response | void> {
   try {
     // Build request-scoped services from the decoded config so concurrent
     // requests with different configs never share (or clobber) state.
     const prowlarrClient = new ProwlarrClient(config.prowlarr);
     const debridManager = new DebridManager(config.debrid);
-    const streamProcessor = new StreamProcessor(config.sorting, config.filtering);
+    const streamProcessor = new StreamProcessor(config.sorting, config.filtering, config.display);
+
+    // Populate real indexer names (cached in memory) for display.
+    try {
+      const nameMap = await prowlarrClient.getIndexerNameMap();
+      if (nameMap.size > 0) {
+        streamProcessor.setIndexerNames(
+          Array.from(nameMap, ([id, name]) => ({ id, name }))
+        );
+      }
+    } catch (error) {
+      console.warn('[stream] indexer names unavailable:', error);
+    }
 
     const { type, id } = req.params;
     const { season, episode } = req.query;
@@ -200,19 +239,25 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
       return res.status(400).json({ streams: [], error: 'Type non supporté' });
     }
 
-    const imdbId = id.startsWith('tt') ? id : undefined;
-    const kitsuId = id.startsWith('kitsu:') ? id : undefined;
+    const parsed = parseStremioId(id);
+    const baseId = parsed.baseId;
     const mediaType = type as 'movie' | 'series';
-    const seasonNum = season ? parseInt(season as string, 10) : undefined;
-    const episodeNum = episode ? parseInt(episode as string, 10) : undefined;
+    const seasonNum = parsed.season ?? (season ? parseInt(season as string, 10) : undefined);
+    const episodeNum = parsed.episode ?? (episode ? parseInt(episode as string, 10) : undefined);
+
+    const imdbId = baseId.startsWith('tt') ? baseId : undefined;
+    const kitsuId = baseId.startsWith('kitsu:') ? baseId : undefined;
 
     // Resolve the title/year so Prowlarr can search by text and so we can
     // strictly discard results that belong to another movie/show.
-    const meta = await resolveMetadata(id, mediaType);
+    const meta = await resolveMetadata(baseId, mediaType);
+    const seasonLabel = seasonNum != null ? ` S${seasonNum}E${episodeNum ?? ''}` : '';
     if (meta) {
-      console.log(`[stream] ${mediaType}:${id} -> "${meta.title}"${meta.year ? ` (${meta.year})` : ''}`);
+      console.log(
+        `[stream] ${mediaType}:${baseId}${seasonLabel} -> "${meta.title}"${meta.year ? ` (${meta.year})` : ''}`
+      );
     } else {
-      console.warn(`[stream] Metadata unresolved for ${mediaType}:${id}`);
+      console.warn(`[stream] Metadata unresolved for ${mediaType}:${baseId}`);
     }
 
     const searchParams: ProwlarrSearchParams = {
@@ -243,7 +288,7 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
       return res.json({
         streams: [{
           name: '⚠️ Métadonnées introuvables',
-          title: `Impossible d'identifier ${id}`,
+          title: `Impossible d'identifier ${baseId}`,
           description: 'Cet ID n\'a pas de métadonnées (Cinemeta/Kitsu). Vérifiez qu\'il existe pour éviter des résultats erronés.'
         }]
       });
@@ -297,12 +342,17 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
 
     allErrors = errors;
 
-    // Sanitize: drop malformed results (missing title / no playable source)
-    // and de-duplicate identical torrents across indexers.
+    // Sanitize: drop malformed results, junk releases (samples/extras) and
+    // duplicates, then strictly filter by resolved title/year/episode.
+    let junkRemoved = 0;
     const seen = new Set<string>();
     const sanitized = results.filter(r => {
       if (!r || typeof r.title !== 'string' || r.title.trim().length === 0) return false;
       if (!r.infoHash && !r.magnetUrl && !r.grabUrl) return false;
+      if (isJunkTitle(r.title)) {
+        junkRemoved++;
+        return false;
+      }
       const key = (r.infoHash || r.guid || r.title).toLowerCase();
       if (seen.has(key)) return false;
       seen.add(key);
@@ -313,6 +363,7 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
     // unrelated releases (e.g. "Whalefall" when asking for "The Odyssey")
     // never reach the client.
     let filtered = sanitized;
+    let usedFallback = false;
     if (meta) {
       const selection = selectMatchingResults(sanitized, {
         title: meta.title,
@@ -322,10 +373,14 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
         episode: episodeNum
       });
       filtered = selection.matches;
-      console.log(
-        `[stream] title filter: ${sanitized.length} -> ${filtered.length} (fallback=${selection.usedFallback})`
-      );
+      usedFallback = selection.usedFallback;
     }
+
+    console.log(
+      `[stream] compare query="${searchParams.query ?? ''}" type=${mediaType}${seasonLabel}` +
+      ` | raw=${results.length} junk=${junkRemoved} dedup=${sanitized.length}` +
+      ` kept=${filtered.length}${usedFallback ? ' (fallback)' : ''} | indexers=${config.selectedIndexerIds.length}`
+    );
 
     allResults = filtered;
     totalResults = allResults.length;
@@ -436,6 +491,10 @@ async function handleStreamRequest(req: Request, res: Response, config: AddonCon
       startTime,
       endTime: Date.now()
     };
+
+    console.log(
+      `[stream] result: kept=${allResults.length} debrided=${debridResolved} errors=${allErrors.length} elapsed=${finalStats.endTime! - startTime}ms`
+    );
 
     const streamResult = streamProcessor.processResults(allResults, debridResults, allErrors, finalStats);
     const allStreams = [...streamResult.streams, ...streamResult.statusStreams];

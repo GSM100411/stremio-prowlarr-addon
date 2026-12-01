@@ -7,18 +7,32 @@ import {
   SearchStats,
   SortConfig,
   FilterConfig,
+  DisplayConfig,
   QualityInfo,
   StreamResult
 } from '../types';
 
+const DEFAULT_DISPLAY: Required<DisplayConfig> = {
+  showResolution: true,
+  showSource: true,
+  showCodec: true,
+  showSize: true,
+  showSeeders: true,
+  showIndexer: true,
+  showCleanTitle: true,
+  compact: false
+};
+
 export class StreamProcessor {
   private sortConfig: SortConfig;
   private filterConfig: FilterConfig;
+  private displayConfig: Required<DisplayConfig>;
   private indexerNames: Map<number, string> = new Map();
 
-  constructor(sortConfig: SortConfig, filterConfig: FilterConfig) {
+  constructor(sortConfig: SortConfig, filterConfig: FilterConfig, displayConfig?: DisplayConfig) {
     this.sortConfig = sortConfig;
     this.filterConfig = filterConfig;
+    this.displayConfig = { ...DEFAULT_DISPLAY, ...(displayConfig || {}) };
   }
 
   setIndexerNames(indexers: Array<{ id: number; name: string }>): void {
@@ -28,9 +42,12 @@ export class StreamProcessor {
     }
   }
 
-  updateConfig(sortConfig: SortConfig, filterConfig: FilterConfig): void {
+  updateConfig(sortConfig: SortConfig, filterConfig: FilterConfig, displayConfig?: DisplayConfig): void {
     this.sortConfig = sortConfig;
     this.filterConfig = filterConfig;
+    if (displayConfig) {
+      this.displayConfig = { ...DEFAULT_DISPLAY, ...displayConfig };
+    }
   }
 
   processResults(
@@ -46,7 +63,8 @@ export class StreamProcessor {
       ...r,
       debrid: debridResults.get(this.getResultKey(r)),
       qualityInfo: this.extractQuality(r.title),
-      indexerName: this.indexerNames.get(r.indexerId) || `Indexer ${r.indexerId}`
+      indexerName:
+        this.indexerNames.get(r.indexerId) || r.indexer || `Indexer ${r.indexerId}`
     }));
 
     const filtered = this.applyFilters(enrichedResults);
@@ -177,30 +195,48 @@ export class StreamProcessor {
   }
 
   private applySorting(results: Array<ProwlarrSearchResult & { debrid?: DebridResult; qualityInfo: QualityInfo; indexerName: string }>): typeof results {
-    const { field, order } = this.sortConfig;
+    const { field, order, cacheFirst } = this.sortConfig;
     const multiplier = order === 'desc' ? -1 : 1;
 
-    return [...results].sort((a, b) => {
-      let comparison = 0;
-
+    const compareByField = (
+      a: ProwlarrSearchResult & { debrid?: DebridResult; qualityInfo: QualityInfo; indexerName: string },
+      b: typeof a
+    ): number => {
       switch (field) {
+        case 'cached':
+          return (a.debrid?.cached ? 1 : 0) - (b.debrid?.cached ? 1 : 0);
         case 'seeders':
-          comparison = (a.seeders ?? 0) - (b.seeders ?? 0);
-          break;
+          return (a.seeders ?? 0) - (b.seeders ?? 0);
         case 'quality':
-          comparison = a.qualityInfo.score - b.qualityInfo.score;
-          break;
+          return a.qualityInfo.score - b.qualityInfo.score;
         case 'size':
-          comparison = a.size - b.size;
-          break;
+          return a.size - b.size;
         case 'indexer':
-          comparison = a.indexerName.localeCompare(b.indexerName);
-          break;
+          return a.indexerName.localeCompare(b.indexerName);
+        case 'title':
+          return a.title.localeCompare(b.title);
         case 'score':
-          comparison = this.calculateScore(a) - this.calculateScore(b);
-          break;
+          return this.calculateScore(a) - this.calculateScore(b);
         default:
-          comparison = 0;
+          return 0;
+      }
+    };
+
+    return [...results].sort((a, b) => {
+      // Cache-first is a hard priority when enabled.
+      if (cacheFirst) {
+        const aCached = a.debrid?.cached ? 1 : 0;
+        const bCached = b.debrid?.cached ? 1 : 0;
+        if (aCached !== bCached) return bCached - aCached;
+      }
+
+      let comparison = compareByField(a, b);
+      // Stable tie-breaker: cached debrid, then seeders.
+      if (comparison === 0) {
+        const aCached = a.debrid?.cached ? 1 : 0;
+        const bCached = b.debrid?.cached ? 1 : 0;
+        if (aCached !== bCached) return bCached - aCached;
+        comparison = (a.seeders ?? 0) - (b.seeders ?? 0);
       }
 
       return comparison * multiplier;
@@ -271,65 +307,94 @@ export class StreamProcessor {
     return { resolution, source, codec, hdr, score };
   }
 
+  private extractTrackers(result: ProwlarrSearchResult): string[] {
+    const sources: string[] = [];
+    if (result.magnetUrl) {
+      const matches = result.magnetUrl.match(/&tr=([^&]+)/g) || [];
+      for (const match of matches) {
+        const url = decodeURIComponent(match.replace(/^&tr=/, ''));
+        if (url) sources.push(`tracker:${url}`);
+      }
+    }
+    return sources;
+  }
+
+  private cleanTorrentTitle(raw: string): string {
+    return raw
+      .replace(/\.(mkv|mp4|avi|mov|m4v|ts|webm|wmv)$/i, '')
+      .replace(/[._]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
   private createStremioStream(
     result: ProwlarrSearchResult & { debrid?: DebridResult; qualityInfo: QualityInfo; indexerName: string }
   ): StremioStream | null {
     const { debrid, qualityInfo, indexerName, title, size, seeders, infoHash, indexerId } = result;
+    const display = this.displayConfig;
 
-    let streamUrl: string | undefined;
-    let behaviorHints: StremioStream['behaviorHints'] = {};
-    let nameParts: string[] = [];
+    const hasDebrid = !!debrid?.streamUrl;
+    const hasTorrent = !!infoHash;
 
-    if (debrid?.streamUrl) {
-      streamUrl = debrid.streamUrl;
-      behaviorHints.notWebReady = false;
-      nameParts.push(debrid.cached ? '🟢 CACHÉ' : '🟡 DÉBRIDÉ');
-    } else if (infoHash) {
-      streamUrl = `magnet:?xt=urn:btih:${infoHash}`;
-      behaviorHints.notWebReady = true;
-      nameParts.push('🧲 MAGNET');
-    } else {
-      return null;
-    }
+    // Stremio needs a playable source: either a direct HTTP(S) URL (debrid) or
+    // a proper infoHash-based torrent. A `magnet:` string in `url` is invalid
+    // and triggers "Source de flux non prise en charge", so we never do that.
+    if (!hasDebrid && !hasTorrent) return null;
 
-    nameParts.push(qualityInfo.resolution);
-    
-    if (qualityInfo.source !== 'Unknown') {
-      nameParts.push(qualityInfo.source);
-    }
-    if (qualityInfo.codec !== 'Unknown') {
-      nameParts.push(qualityInfo.codec);
-    }
-    if (qualityInfo.hdr) {
-      nameParts.push('HDR');
-    }
+    const cacheBadge = hasDebrid
+      ? debrid!.cached
+        ? '⚡ CACHÉ'
+        : '🟡 DÉBRIDÉ'
+      : '🧲 TORRENT';
 
-    const sizeGB = (size / (1024 * 1024 * 1024)).toFixed(2);
-    nameParts.push(`${sizeGB} GB`);
+    const resParts: string[] = [];
+    if (display.showResolution && qualityInfo.resolution !== 'Unknown') resParts.push(qualityInfo.resolution);
+    if (qualityInfo.hdr) resParts.push('HDR');
+    if (display.showSource && qualityInfo.source !== 'Unknown') resParts.push(qualityInfo.source);
+    if (display.showCodec && qualityInfo.codec !== 'Unknown') resParts.push(qualityInfo.codec);
 
-    if (seeders && seeders > 0) {
-      nameParts.push(`🌱 ${seeders}`);
-    }
+    const sizeGB = size > 0 ? `${(size / (1024 * 1024 * 1024)).toFixed(2)} GB` : '';
+    const seederPart = seeders != null ? `🌱 ${seeders}` : '';
 
-    nameParts.push(`[${indexerName}]`);
+    const nameParts: string[] = [cacheBadge];
+    if (resParts.length) nameParts.push(resParts.join(display.compact ? ' ' : ' · '));
+    if (display.showSize && sizeGB) nameParts.push(sizeGB);
+    if (!display.compact && display.showSeeders && seederPart) nameParts.push(seederPart);
+    if (display.showIndexer) nameParts.push(`[${indexerName}]`);
+    const name = nameParts.filter(Boolean).join(' · ');
 
-    const name = nameParts.join(' · ');
+    const cleanTitle = this.cleanTorrentTitle(title);
+    const metaParts: string[] = [];
+    if (resParts.length) metaParts.push(resParts.join(' · '));
+    if (display.showSize && sizeGB) metaParts.push(`💾 ${sizeGB}`);
+    if (display.showSeeders && seederPart) metaParts.push(seederPart);
+    if (display.showIndexer) metaParts.push(`[${indexerName}]`);
+    const metaLine = metaParts.join(' · ');
+
+    const titleLines: string[] = [display.showCleanTitle ? cleanTitle : title];
+    if (metaLine) titleLines.push(metaLine);
+    const displayTitle = titleLines.join('\n');
 
     const stream: StremioStream = {
       name,
-      title,
-      url: streamUrl,
-      infoHash,
+      title: displayTitle,
       behaviorHints: {
-        ...behaviorHints,
         filename: title,
         videoSize: size,
         bingeGroup: `prowlarr-${indexerId}`
       }
     };
 
-    if (debrid?.fileIdx !== undefined) {
-      stream.fileIdx = debrid.fileIdx;
+    if (hasDebrid) {
+      stream.url = debrid!.streamUrl;
+      stream.behaviorHints!.notWebReady = false;
+      if (debrid!.filename) stream.behaviorHints!.filename = debrid!.filename;
+    } else {
+      stream.infoHash = infoHash!;
+      stream.fileIdx = debrid?.fileIdx ?? 0;
+      const trackers = this.extractTrackers(result);
+      if (trackers.length > 0) stream.sources = trackers;
+      stream.behaviorHints!.notWebReady = true;
     }
 
     return stream;

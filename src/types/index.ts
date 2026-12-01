@@ -99,11 +99,23 @@ export interface AddonConfig {
   debrid: DebridConfig;
   sorting: SortConfig;
   filtering: FilterConfig;
+  display?: DisplayConfig;
 }
 
+export type SortField =
+  | 'cached'
+  | 'seeders'
+  | 'quality'
+  | 'size'
+  | 'indexer'
+  | 'score'
+  | 'title';
+
 export interface SortConfig {
-  field: 'seeders' | 'quality' | 'size' | 'indexer' | 'score';
+  field: SortField;
   order: 'asc' | 'desc';
+  /** Always surface debrid-cached streams before the rest. */
+  cacheFirst?: boolean;
 }
 
 export interface FilterConfig {
@@ -112,6 +124,25 @@ export interface FilterConfig {
   minSeeders?: number;
   maxSizeGB?: number;
   languages?: string[];
+}
+
+export interface DisplayConfig {
+  /** Show resolution (4K/1080p/...) in the name. */
+  showResolution?: boolean;
+  /** Show source (BluRay/WEB/...). */
+  showSource?: boolean;
+  /** Show codec (HEVC/H.264/...). */
+  showCodec?: boolean;
+  /** Show file size. */
+  showSize?: boolean;
+  /** Show seeder count. */
+  showSeeders?: boolean;
+  /** Show the indexer name. */
+  showIndexer?: boolean;
+  /** Show the cleaned torrent title on the second line. */
+  showCleanTitle?: boolean;
+  /** Single compact line for the name instead of the detailed breakdown. */
+  compact?: boolean;
 }
 
 export interface StreamResult {
@@ -127,6 +158,7 @@ export interface StremioStream {
   url?: string;
   infoHash?: string;
   fileIdx?: number;
+  sources?: string[];
   behaviorHints?: {
     bingeGroup?: string;
     notWebReady?: boolean;
